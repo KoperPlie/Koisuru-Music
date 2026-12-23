@@ -1,5 +1,7 @@
 # 第三方说明
 
+本项目原创代码采用 MITNC-1.0，完整条款见根目录 `LICENSE`。本文件仅说明第三方依赖、协议参考和随 APK 分发的许可证。
+
 本工程通过 Gradle 使用 AndroidX、Jetpack Compose、Media3、Kotlin、Kotlin Coroutines、OkHttp 和 Coil。相应版权归各项目维护者所有，依赖分发附带的许可证以对应版本为准。
 
 玻璃效果使用 Kyant 的 Backdrop 1.0.6（Apache License 2.0）。圆角透镜着色器使用 Liquid-Glass-Android `GlassLensRenderer` 改编，增加了明暗主题的亮度调节和双向边缘高光。Liquid-Glass-Android 版权所有 © 2025–2026 pandadog，采用 MIT 许可。两份许可文本随 APK 分发，见 `assets/licenses/Apache-2.0.txt` 和 `assets/licenses/Liquid-Glass-Android-MIT.txt`。
