@@ -6,7 +6,7 @@
 
 玻璃效果使用 Kyant 的 Backdrop 1.0.6（Apache License 2.0）。圆角透镜着色器使用 Liquid-Glass-Android `GlassLensRenderer` 改编，增加了明暗主题的亮度调节和双向边缘高光。Liquid-Glass-Android 版权所有 © 2025–2026 pandadog，采用 MIT 许可。两份许可文本随 APK 分发，见 `assets/licenses/Apache-2.0.txt` 和 `assets/licenses/Liquid-Glass-Android-MIT.txt`。
 
-歌词交互参考 AppleMusicLyrics，歌词高亮与滚动通过原生 Compose 独立实现。
+歌词视觉研究参考 [AMLL / Apple Music-like Lyrics](https://github.com/amll-dev/applemusic-like-lyrics)，该项目采用 AGPL-3.0-only。当前 Android 歌词渲染使用原生 Compose 独立实现，采用时间驱动的逐字高亮、当前行 bloom 和邻行层级衰减思路。
 
 网易云账号信息、推荐、歌词和封面来自用户请求的网易云服务，相关内容与商标归其权利人所有。应用不内置歌曲音频、封面或歌词。
 

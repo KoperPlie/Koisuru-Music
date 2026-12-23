@@ -230,7 +230,7 @@ internal fun PlaylistCarousel(
 ) {
     LazyRow(state = listState, horizontalArrangement = Arrangement.spacedBy(15.dp)) {
         items(playlists, key = { it.id }) { playlist ->
-            Column(Modifier.width(152.dp).clip(RoundedCornerShape(20.dp)).clickable { onClick(playlist) },
+            Column(Modifier.width(152.dp).clickable { onClick(playlist) },
                 verticalArrangement = Arrangement.spacedBy(9.dp)) {
                 MusicArtwork(playlist.coverUrl, Modifier.size(152.dp), corner = 21)
                 Text(playlist.name, color = MusicInk, fontWeight = FontWeight.SemiBold, fontSize = 13.sp,

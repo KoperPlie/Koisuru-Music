@@ -8,6 +8,18 @@
             <intent-filter><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.LAUNCHER" /></intent-filter>
         </activity>
         <activity
+            android:name=".MusicPluginActivity"
+            android:exported="true"
+            android:windowSoftInputMode="adjustResize">
+            <meta-data
+                android:name="com.ai.assistance.koisuru.music.PLUGIN_API_VERSION"
+                android:value="1" />
+            <intent-filter>
+                <action android:name="com.ai.assistance.koisuru.music.action.OPEN_PLUGIN" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+        <activity
             android:name=".ui.QqOAuthActivity"
             android:exported="false"
             android:launchMode="singleTask"

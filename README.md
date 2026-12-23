@@ -5,7 +5,7 @@
 
 一款原生 Android 音乐播放器，提供多平台搜索、歌单、歌词和播放能力。
 
-**0.1.52 (53)** · Android 8.0+ · Kotlin · Jetpack Compose · Media3
+**0.1.53 (54)** · Android 8.0+ · Kotlin · Jetpack Compose · Media3
 
 ## 功能
 
@@ -40,7 +40,7 @@ Release 构建不启用 R8 混淆或代码缩减。仓库不包含签名文件�
 
 ## Release
 
-[下载 Koisuru Music 0.1.52](https://github.com/KoperPlie/Koisuru-Music/releases/tag/v0.1.52)
+[下载已发布版本](https://github.com/KoperPlie/Koisuru-Music/releases)
 
 ## 许可
 

@@ -18,8 +18,8 @@ android {
         applicationId = "com.ai.assistance.koisuru.musicdemo"
         minSdk = 26
         targetSdk = 36
-        versionCode = 53
-        versionName = "0.1.52"
+        versionCode = 54
+        versionName = "0.1.53"
     }
     if (hasReleaseSigning) signingConfigs {
         create("release") {
@@ -56,4 +56,5 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.google.zxing:core:3.5.3")
+    testImplementation("junit:junit:4.13.2")
 }

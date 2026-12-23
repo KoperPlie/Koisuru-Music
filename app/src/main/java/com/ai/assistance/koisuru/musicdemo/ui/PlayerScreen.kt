@@ -77,17 +77,18 @@ fun PlayerScreen(
     onTrackDetails: (Track) -> Unit,
     onArtistDetails: (MusicArtist) -> Unit,
     customBackgroundUri: String? = null,
+    manageStatusBarIcons: Boolean = true,
 ) {
     val track = state.current ?: return
     val view = LocalView.current
-    DisposableEffect(view) {
+    DisposableEffect(view, manageStatusBarIcons) {
         val bars = view.context.playerActivity()?.window?.let { WindowCompat.getInsetsController(it, view) }
         val status = bars?.isAppearanceLightStatusBars
         val navigation = bars?.isAppearanceLightNavigationBars
-        bars?.isAppearanceLightStatusBars = false
+        if (manageStatusBarIcons) bars?.isAppearanceLightStatusBars = false
         bars?.isAppearanceLightNavigationBars = false
         onDispose {
-            if (status != null) bars.isAppearanceLightStatusBars = status
+            if (manageStatusBarIcons && status != null) bars.isAppearanceLightStatusBars = status
             if (navigation != null) bars.isAppearanceLightNavigationBars = navigation
         }
     }

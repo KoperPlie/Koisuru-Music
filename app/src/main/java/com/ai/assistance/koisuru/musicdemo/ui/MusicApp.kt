@@ -78,7 +78,7 @@ private enum class MusicPage(val title: String = "Koisuru Music") {
 private data class MusicRoute(val page: MusicPage, val item: MusicItem? = null)
 
 @Composable
-fun MusicApp(controller: MusicController) {
+fun MusicApp(controller: MusicController, onReturnToHost: (() -> Unit)? = null) {
     val context = LocalContext.current
     val settingsStore = remember(context) { MusicSettingsStore(context) }
     var settings by remember { mutableStateOf(settingsStore.load()) }
@@ -112,6 +112,7 @@ fun MusicApp(controller: MusicController) {
     }
     MaterialTheme(colorScheme = colors) {
       CompositionLocalProvider(LocalContentColor provides colors.onSurface) {
+       MusicPluginContainer(onReturnToHost) {
         val state by controller.state.collectAsStateWithLifecycle()
         var tab by rememberSaveable { mutableIntStateOf(0) }
         var query by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue()) }
@@ -361,7 +362,8 @@ fun MusicApp(controller: MusicController) {
                     onAddToPlaylist = { song -> panel = LibraryPanel.Add(song) },
                     onTrackDetails = { song -> showPlayer = false; openSongAlbum(song) },
                     onArtistDetails = { artist -> showPlayer = false; openArtistDetails(artist) },
-                    customBackgroundUri = settings.backgroundUri)
+                    customBackgroundUri = settings.backgroundUri,
+                    manageStatusBarIcons = onReturnToHost == null)
             }
             LibraryOverlay(panel, state, controller, onPanel = { panel = it },
                 onLogin = { showLogin = true }, onDetails = ::openItem)
@@ -412,6 +414,7 @@ fun MusicApp(controller: MusicController) {
             }) { Text("退出登录") } },
             dismissButton = { TextButton(onClick = { showAccount = false }) { Text("取消") } })
 
+       }
       }
     }
 }

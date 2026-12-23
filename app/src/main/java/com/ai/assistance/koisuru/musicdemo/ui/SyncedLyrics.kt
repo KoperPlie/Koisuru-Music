@@ -2,6 +2,7 @@ package com.ai.assistance.koisuru.musicdemo.ui
 
 import android.os.SystemClock
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -24,7 +25,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Lyrics
 import androidx.compose.material3.CircularProgressIndicator
@@ -45,21 +45,30 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
-import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.Paint
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.TransformOrigin
-import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.ResolvedTextDirection
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -71,7 +80,12 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.isActive
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.absoluteValue
-import kotlin.math.min
+import kotlin.math.PI
+import kotlin.math.sin
+import kotlin.math.sqrt
+
+private val emphasizeInEasing = CubicBezierEasing(0.2f, 0.4f, 0.58f, 1f)
+private val emphasizeOutEasing = CubicBezierEasing(0.3f, 0f, 0.58f, 1f)
 
 /** Interpolate only the small gap between authoritative 50 ms playback samples. */
 @Composable
@@ -199,10 +213,20 @@ internal fun LyricViewport(
                     else -> 0.37f
                 }
                 val opacity by animateFloatAsState(opacityTarget, tween(260), label = "lyric-opacity-$index")
+                val scaleTarget = when {
+                    selected -> 1f
+                    distance == 1 -> 0.975f
+                    distance == 2 -> 0.945f
+                    else -> 0.92f
+                }
+                val lineScale by animateFloatAsState(scaleTarget, tween(320), label = "lyric-scale-$index")
+                val lineBlur = if (selected) 0.dp else (distance.coerceAtMost(3) * 1.15f).dp
                 Column(Modifier.fillMaxWidth().graphicsLayer {
                     alpha = opacity
+                    scaleX = lineScale
+                    scaleY = lineScale
                     transformOrigin = TransformOrigin(0f, 0.5f)
-                }.clip(RoundedCornerShape(10.dp)).clickable(enabled = allowed) {
+                }.then(if (selected) Modifier else Modifier.blur(lineBlur)).clickable(enabled = allowed) {
                     follow = true
                     onSeek(line.startMs)
                 }.padding(vertical = 3.dp)) {
@@ -227,12 +251,41 @@ internal fun LyricViewport(
     }
 }
 
-private data class WordRange(val from: Int, val until: Int, val timing: LyricWord)
+private data class WordRange(val from: Int, val until: Int, val timing: LyricWord) {
+    val slow: Boolean
+        get() {
+            val duration = (timing.endMs - timing.startMs).coerceAtLeast(0L)
+            val characters = timing.text.codePointCount(0, timing.text.length).coerceAtLeast(1)
+            val hasCjk = timing.text.any { it in '\u3400'..'\u4dbf' || it in '\u4e00'..'\u9fff' }
+            return duration >= 1_000L && (hasCjk || characters in 2..7)
+        }
+}
 
-/** Each sung glyph is clipped at its actual laid-out position, including wrapped words. */
+private data class GlyphRange(
+    val from: Int,
+    val until: Int,
+    val word: WordRange,
+    val index: Int,
+    val count: Int,
+)
+
+private data class PositionedGlyph(
+    val range: GlyphRange,
+    val baseLayout: TextLayoutResult,
+    val baseOrigin: Offset,
+    val glowLayout: TextLayoutResult,
+    val glowOrigin: Offset,
+    val bounds: Rect,
+)
+
+/**
+ * Apple Music-style emphasis adapted from public AMLL visual concepts.
+ * The renderer stays native to this Compose screen and uses the existing word timings.
+ */
 @Composable
 private fun WordHighlightText(line: LyricLine, timeMs: Long, active: Boolean) {
     var layout by remember(line) { mutableStateOf<TextLayoutResult?>(null) }
+    val density = LocalDensity.current
     val ranges = remember(line) {
         var cursor = 0
         buildList {
@@ -247,48 +300,321 @@ private fun WordHighlightText(line: LyricLine, timeMs: Long, active: Boolean) {
             }
         }
     }
+    val glyphs = remember(ranges) { ranges.flatMap { word -> word.glyphs(line.text) } }
+    val wordBounds = remember(layout, ranges) {
+        val result = layout ?: return@remember emptyMap()
+        ranges.mapNotNull { word ->
+            textRangeBounds(result, word.from, word.until)?.let { word to it }
+        }.toMap()
+    }
     val style = MaterialTheme.typography.headlineLarge.copy(fontSize = 31.sp, lineHeight = 41.sp,
         fontWeight = FontWeight.Bold, letterSpacing = (-0.45).sp, textAlign = TextAlign.Start)
+    val glowStyle = remember(style, density) {
+        style.copy(shadow = Shadow(
+            color = Color.White.copy(alpha = 0.60f),
+            blurRadius = with(density) { 12.dp.toPx() },
+        ))
+    }
+    val textMeasurer = rememberTextMeasurer()
+    val positionedGlyphs = remember(line, layout, glyphs, style, glowStyle, textMeasurer) {
+        val lineLayout = layout ?: return@remember emptyList()
+        glyphs.mapNotNull { glyph ->
+            val bounds = lineLayout.getBoundingBox(glyph.from)
+            if (bounds.width <= 0f || bounds.height <= 0f) return@mapNotNull null
+            val glyphText = line.text.substring(glyph.from, glyph.until)
+            val baseLayout = textMeasurer.measure(
+                text = AnnotatedString(glyphText),
+                style = style,
+                softWrap = false,
+                maxLines = 1,
+            )
+            val glyphLayout = textMeasurer.measure(
+                text = AnnotatedString(glyphText),
+                style = glowStyle,
+                softWrap = false,
+                maxLines = 1,
+            )
+            val baseBounds = baseLayout.getBoundingBox(0)
+            val glyphBounds = glyphLayout.getBoundingBox(0)
+            val lineNumber = lineLayout.getLineForOffset(glyph.from)
+            val baseline = lineLayout.getLineBaseline(lineNumber)
+            val baseOrigin = Offset(
+                x = bounds.center.x - baseBounds.center.x,
+                y = baseline - baseLayout.getLineBaseline(0),
+            )
+            val glowOrigin = Offset(
+                x = bounds.center.x - glyphBounds.center.x,
+                y = baseline - glyphLayout.getLineBaseline(0),
+            )
+            PositionedGlyph(glyph, baseLayout, baseOrigin, glyphLayout, glowOrigin, bounds)
+        }
+    }
+    val floatDistance = with(density) { 4.dp.toPx() }
+    val movingGlyphs = if (active) glyphs.filter {
+        it.word.slow && glyphAnimation(it, timeMs).emphasis > 0.025f
+    } else emptyList()
+    val restingText = remember(line.text, movingGlyphs) {
+        buildAnnotatedString {
+            append(line.text.ifBlank { "♪" })
+            // Omit moving ink without subtracting antialiased edges from a painted copy.
+            movingGlyphs.forEach { glyph ->
+                addStyle(SpanStyle(color = Color.Transparent), glyph.from, glyph.until)
+            }
+        }
+    }
     Box(Modifier.fillMaxWidth()) {
-        Text(line.text.ifBlank { "♪" }, color = Color.White.copy(alpha = if (active && ranges.isNotEmpty()) 0.36f else 1f),
+        Text(restingText, color = Color.White.copy(alpha = if (active && glyphs.isNotEmpty()) 0.36f else 1f),
             style = style, modifier = Modifier.fillMaxWidth(), onTextLayout = { layout = it })
-        if (active && ranges.isNotEmpty()) {
-            Text(line.text, color = Color.White, style = style,
+        if (active && glyphs.isNotEmpty()) {
+            if (movingGlyphs.isNotEmpty()) {
+                Text(
+                    line.text,
+                    color = Color.White.copy(alpha = 0.36f),
+                    style = style,
+                    modifier = Modifier.fillMaxWidth().clearAndSetSemantics { }.drawWithContent {
+                        if (layout == null) return@drawWithContent
+                        movingGlyphs.forEach { glyph ->
+                            val positioned = positionedGlyphs.firstOrNull { it.range == glyph } ?: return@forEach
+                            val animation = glyphAnimation(glyph, timeMs)
+                            drawGlyph(
+                                positioned = positioned,
+                                offsetY = -animation.float * floatDistance,
+                                scale = animation.scale,
+                            )
+                        }
+                    },
+                )
+            }
+            Text(
+                restingText,
+                color = Color.White,
+                style = style,
                 modifier = Modifier.fillMaxWidth().clearAndSetSemantics { }.drawWithContent {
                     val result = layout ?: return@drawWithContent
-                    val path = Path()
-                    ranges.forEach { range ->
-                        val word = range.timing
-                        val progress = when {
-                            timeMs < word.startMs -> 0f
-                            word.endMs <= word.startMs || timeMs >= word.endMs -> 1f
-                            else -> (timeMs - word.startMs).toFloat() / (word.endMs - word.startMs).toFloat()
-                        }
+                    ranges.forEach { word ->
+                        val progress = wordProgress(word.timing, timeMs)
                         if (progress <= 0f) return@forEach
-                        val glyphs = mutableListOf<Pair<Int, Rect>>()
-                        var offset = range.from
-                        while (offset < range.until && offset < result.layoutInput.text.length) {
-                            val bounds = result.getBoundingBox(offset)
-                            if (bounds.width > 0f && bounds.height > 0f) glyphs += offset to bounds
-                            offset += Character.charCount(Character.codePointAt(line.text, offset))
-                        }
-                        var remaining = glyphs.sumOf { it.second.width.toDouble() }.toFloat() * progress
-                        for ((index, bounds) in glyphs) {
-                            if (remaining <= 0f) break
-                            val width = min(bounds.width, remaining)
-                            val rtl = result.getBidiRunDirection(index) == ResolvedTextDirection.Rtl
-                            path.addRect(Rect(
-                                left = if (rtl) bounds.right - width else bounds.left,
-                                top = bounds.top,
-                                right = if (rtl) bounds.right else bounds.left + width,
-                                bottom = bounds.bottom,
-                            ))
-                            remaining -= bounds.width
+                        drawSweptWord(result, word, progress) {
+                            this@drawWithContent.drawContent()
                         }
                     }
-                    clipPath(path) { this@drawWithContent.drawContent() }
+                },
+            )
+            Text(
+                line.text,
+                color = Color.White.copy(alpha = 0.54f),
+                style = glowStyle,
+                modifier = Modifier.fillMaxWidth().drawWithContent {
+                    if (layout == null) return@drawWithContent
+                    movingGlyphs.forEach { glyph ->
+                        val positioned = positionedGlyphs.firstOrNull { it.range == glyph } ?: return@forEach
+                        val sweepBounds = wordBounds[glyph.word] ?: return@forEach
+                        val animation = glyphAnimation(glyph, timeMs)
+                        drawSweptGlyph(
+                            positioned = positioned,
+                            sweepBounds = sweepBounds,
+                            progress = wordProgress(glyph.word.timing, timeMs),
+                            strength = animation.emphasis,
+                            float = animation.float,
+                            scale = animation.scale,
+                            floatDistance = floatDistance,
+                        )
+                    }
                 },
             )
         }
     }
+}
+
+private fun WordRange.glyphs(text: String): List<GlyphRange> {
+    val result = ArrayList<GlyphRange>()
+    var offset = from
+    var index = 0
+    val count = text.substring(from, until).codePointCount(0, until - from).coerceAtLeast(1)
+    while (offset < until) {
+        val next = (offset + Character.charCount(Character.codePointAt(text, offset))).coerceAtMost(until)
+        result += GlyphRange(offset, next, this, index, count)
+        offset = next
+        index++
+    }
+    return result
+}
+
+private fun wordProgress(word: LyricWord, timeMs: Long): Float = when {
+    word.endMs <= word.startMs -> if (timeMs >= word.endMs) 1f else 0f
+    timeMs <= word.startMs -> 0f
+    timeMs >= word.endMs -> 1f
+    else -> (timeMs - word.startMs).toFloat() / (word.endMs - word.startMs).toFloat()
+}
+
+private data class GlyphAnimation(
+    val emphasis: Float,
+    val float: Float,
+    val scale: Float,
+)
+
+private fun glyphAnimation(glyph: GlyphRange, timeMs: Long): GlyphAnimation {
+    if (!glyph.word.slow) return GlyphAnimation(0f, 0f, 1f)
+
+    val word = glyph.word.timing
+    val duration = (word.endMs - word.startMs).coerceAtLeast(1_000L).toFloat()
+    val stagger = duration / (2.5f * glyph.count)
+    val animationStart = word.startMs + stagger * glyph.index
+    val local = (timeMs - animationStart) / duration
+    if (local <= 0f || local >= 1f) return GlyphAnimation(0f, 0f, 1f)
+
+    val easing = if (local < 0.5f) {
+        emphasizeInEasing.transform(local * 2f)
+    } else {
+        1f - emphasizeOutEasing.transform((local - 0.5f) * 2f)
+    }
+    var amount = duration / 2_000f
+    amount = if (amount > 1f) sqrt(amount.toDouble()).toFloat() else amount * amount * amount
+    amount = (amount * 0.6f).coerceAtMost(1.2f)
+    val float = sin(local * PI).toFloat()
+    return GlyphAnimation(
+        emphasis = easing,
+        float = float,
+        scale = 1f + easing * 0.1f * amount,
+    )
+}
+
+private fun DrawScope.drawGlyph(
+    positioned: PositionedGlyph,
+    offsetY: Float,
+    scale: Float,
+) {
+    val bounds = positioned.bounds
+    if (bounds.width <= 0f || bounds.height <= 0f) return
+    withTransform({
+        translate(0f, offsetY)
+        scale(scale, scale, Offset((bounds.left + bounds.right) / 2f, (bounds.top + bounds.bottom) / 2f))
+    }) {
+        drawText(
+            textLayoutResult = positioned.baseLayout,
+            color = Color.White.copy(alpha = 0.36f),
+            topLeft = positioned.baseOrigin,
+        )
+    }
+}
+
+private fun DrawScope.drawSweptGlyph(
+    positioned: PositionedGlyph,
+    sweepBounds: Rect,
+    progress: Float,
+    strength: Float,
+    float: Float,
+    scale: Float,
+    floatDistance: Float,
+) {
+    if (progress <= 0f) return
+    val bounds = positioned.bounds
+    if (bounds.width <= 0f || bounds.height <= 0f) return
+    val glowPadding = (positioned.glowLayout.layoutInput.style.shadow?.blurRadius ?: 0f) * 2f + floatDistance
+    val layerBounds = Rect(-glowPadding, -glowPadding, size.width + glowPadding, size.height + glowPadding)
+    drawContext.canvas.saveLayer(layerBounds, Paint())
+    try {
+        withTransform({
+            translate(0f, -float * floatDistance)
+            scale(scale, scale, Offset((bounds.left + bounds.right) / 2f, (bounds.top + bounds.bottom) / 2f))
+        }) {
+            // Fade only the added glow. Sung letters keep their regular white highlight.
+            drawContext.canvas.saveLayer(layerBounds, Paint().apply { alpha = strength.coerceIn(0f, 1f) })
+            try {
+                drawText(
+                    textLayoutResult = positioned.glowLayout,
+                    color = Color.White.copy(alpha = 0.54f),
+                    topLeft = positioned.glowOrigin,
+                )
+            } finally {
+                drawContext.canvas.restore()
+            }
+            drawText(
+                textLayoutResult = positioned.baseLayout,
+                color = Color.White,
+                topLeft = positioned.baseOrigin,
+            )
+        }
+        // All letters share the word's clock and gradient coordinates after their transforms.
+        drawHighlightMask(sweepBounds, progress, layerBounds)
+    } finally {
+        drawContext.canvas.restore()
+    }
+}
+
+private fun DrawScope.drawSweptWord(
+    layout: TextLayoutResult,
+    word: WordRange,
+    progress: Float,
+    drawContent: DrawScope.() -> Unit,
+) {
+    val bounds = textRangeBounds(layout, word.from, word.until) ?: return
+    drawSweptMask(bounds, progress, drawContent)
+}
+
+private fun DrawScope.drawSweptMask(
+    bounds: Rect,
+    progress: Float,
+    drawContent: DrawScope.() -> Unit,
+) {
+    if (progress <= 0f || bounds.width <= 0f) return
+    if (progress >= 1f) {
+        clipRect(bounds.left, bounds.top, bounds.right, bounds.bottom) {
+            drawContent()
+        }
+        return
+    }
+
+    val layerBounds = Rect(0f, 0f, size.width, size.height)
+    drawContext.canvas.saveLayer(layerBounds, Paint())
+    try {
+        clipRect(bounds.left, bounds.top, bounds.right, bounds.bottom) {
+            drawContent()
+            drawHighlightMask(bounds, progress)
+        }
+    } finally {
+        drawContext.canvas.restore()
+    }
+}
+
+private fun DrawScope.drawHighlightMask(
+    bounds: Rect,
+    progress: Float,
+    maskBounds: Rect = Rect(0f, 0f, size.width, size.height),
+) {
+    if (progress >= 1f) return
+    val feather = (bounds.height * 0.34f / bounds.width).coerceIn(0.025f, 0.22f)
+    val fadeStart = (progress - feather * 0.5f).coerceAtLeast(0f)
+    val fadeEnd = (progress + feather * 0.5f).coerceAtMost(1f)
+    val stops = buildList {
+        add(0f to Color.White)
+        if (fadeStart > 0.001f) add(fadeStart to Color.White)
+        if (fadeEnd > fadeStart + 0.001f) add(fadeEnd to Color.Transparent)
+        add(1f to Color.Transparent)
+    }.toTypedArray()
+    drawRect(
+        brush = Brush.horizontalGradient(*stops, startX = bounds.left, endX = bounds.right),
+        topLeft = maskBounds.topLeft,
+        size = maskBounds.size,
+        blendMode = BlendMode.DstIn,
+    )
+}
+
+private fun textRangeBounds(layout: TextLayoutResult, from: Int, until: Int): Rect? {
+    var left = Float.POSITIVE_INFINITY
+    var top = Float.POSITIVE_INFINITY
+    var right = Float.NEGATIVE_INFINITY
+    var bottom = Float.NEGATIVE_INFINITY
+    var offset = from
+    while (offset < until) {
+        val bounds = layout.getBoundingBox(offset)
+        if (bounds.width > 0f && bounds.height > 0f) {
+            left = minOf(left, bounds.left)
+            top = minOf(top, bounds.top)
+            right = maxOf(right, bounds.right)
+            bottom = maxOf(bottom, bounds.bottom)
+        }
+        offset += Character.charCount(Character.codePointAt(layout.layoutInput.text.text, offset))
+    }
+    return if (left.isFinite() && right > left && bottom > top) Rect(left, top, right, bottom) else null
 }
