@@ -34,4 +34,19 @@ class MusicPluginContractTest {
             assertFalse(MusicPluginContract.accepts(action, 1, MusicPluginContract.HOST_PACKAGE))
         }
     }
+
+    @Test
+    fun acceptsReturnOnlyForTheExistingNavigationSession() {
+        assertTrue(MusicPluginContract.acceptsReturn(MusicPluginContract.ACTION_RETURN_FROM_QQ, "session-a", "session-a"))
+        assertFalse(MusicPluginContract.acceptsReturn(MusicPluginContract.ACTION_RETURN_FROM_QQ, "session-a", "session-b"))
+        assertFalse(MusicPluginContract.acceptsReturn(MusicPluginContract.ACTION_RETURN_FROM_QQ, "session-a", null))
+        assertFalse(MusicPluginContract.acceptsReturn(MusicPluginContract.ACTION_RETURN_FROM_QQ, null, "session-a"))
+        assertFalse(MusicPluginContract.acceptsReturn(MusicPluginContract.ACTION_RETURN_FROM_QQ, "", ""))
+        assertFalse(MusicPluginContract.acceptsReturn(MusicPluginContract.ACTION_OPEN_PLUGIN, "session-a", "session-a"))
+    }
+
+    @Test
+    fun internalReturnCannotCreateANewPluginActivity() {
+        assertFalse(MusicPluginContract.accepts(MusicPluginContract.ACTION_RETURN_FROM_QQ, 1, MusicPluginContract.HOST_PACKAGE))
+    }
 }

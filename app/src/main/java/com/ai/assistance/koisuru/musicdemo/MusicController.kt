@@ -797,7 +797,8 @@ class MusicController private constructor(context: Context) {
                 },
             ))
         val dataSource = androidx.media3.datasource.DefaultDataSource.Factory(app, http)
-        return ExoPlayer.Builder(app).setMediaSourceFactory(DefaultMediaSourceFactory(dataSource))
+        return ExoPlayer.Builder(app)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(dataSource))
             .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), true)
             .setHandleAudioBecomingNoisy(true).build().also { p ->
                 player = p

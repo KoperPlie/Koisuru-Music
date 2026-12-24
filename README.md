@@ -5,7 +5,7 @@
 
 一款原生 Android 音乐播放器，提供多平台搜索、歌单、歌词和播放能力。
 
-**0.1.53 (54)** · Android 8.0+ · Kotlin · Jetpack Compose · Media3
+**0.1.54 (55)** · Android 8.0+ · Kotlin · Jetpack Compose · Media3
 
 ## 功能
 
@@ -16,6 +16,15 @@
 - 音质选择、播放队列、顺序播放、循环播放和随机播放
 - 锁屏控制、媒体通知、耳机断开暂停和后台播放
 - 壁纸取色、暗色模式和玻璃质感界面
+- 封面页在大图下方展示曲目信息，点击封面或左下角按钮可在大图与歌词页缩略图之间切换
+
+## Koisuru 音乐插件
+
+同一 APK 支持从桌面独立运行，也支持从 Koisuru 聊天页面的“音乐”入口打开插件。插件与独立模式共用界面、账号、歌单和播放器。在插件首页使用系统返回手势或返回键可回到聊天。此阶段仅接入插件入口，“一起听歌”图标仍是未开放占位，没有跨应用播放状态同步或角色联动。
+
+插件 Activity 为 `com.ai.assistance.koisuru.musicdemo.MusicPluginActivity`，只接受 Koisuru 通过 Activity Result 发起的显式请求。action 为 `com.ai.assistance.koisuru.music.action.OPEN_PLUGIN`，整数 extra `com.ai.assistance.koisuru.music.extra.PROTOCOL_VERSION` 为 `1`。Activity metadata `com.ai.assistance.koisuru.music.PLUGIN_API_VERSION` 为 `1`，成功返回时回传协议版本，不接收角色、聊天内容或账号凭据。
+
+从插件发起的 QQ 外部授权回传会尝试恢复原插件页面，保留系统返回聊天的路径。若原插件 Activity 已被系统销毁，回传会沿用独立音乐应用入口，避免新建缺少宿主返回关系的插件页面。
 
 ## 平台
 

@@ -721,8 +721,8 @@ class QishuiRepository(context: Context) : MusicRepository {
     private fun randomDigits(length: Int): String {
         val random = SecureRandom()
         return buildString {
-            append(random.nextInt(1, 10))
-            repeat(length - 1) { append(random.nextInt(0, 10)) }
+            append(random.nextInt(9) + 1)
+            repeat(length - 1) { append(random.nextInt(10)) }
         }
     }
 
@@ -2238,11 +2238,7 @@ class QishuiRepository(context: Context) : MusicRepository {
     private fun persistedDigits(key: String, length: Int): String {
         val saved = devicePreferences.getString(key, null)
         if (saved != null && saved.matches(Regex("[1-9]\\d{${length - 1}}"))) return saved
-        val random = SecureRandom()
-        val value = buildString {
-            append(random.nextInt(1, 10))
-            repeat(length - 1) { append(random.nextInt(0, 10)) }
-        }
+        val value = randomDigits(length)
         devicePreferences.edit().putString(key, value).apply()
         return value
     }

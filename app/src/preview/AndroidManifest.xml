@@ -1,0 +1,25 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <uses-permission android:name="android.permission.INTERNET" tools:node="remove" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" tools:node="remove" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" tools:node="remove" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" tools:node="remove" />
+    <application android:label="Koisuru Music · 一起听预览" tools:replace="android:label">
+        <activity android:name=".MainActivity" tools:node="remove" />
+        <activity-alias android:name=".MusicLauncher" tools:node="remove" />
+        <activity android:name=".MusicPluginActivity" tools:node="remove" />
+        <activity android:name=".ui.QqOAuthActivity" tools:node="remove" />
+        <activity android:name=".ui.BrowserLinkActivity" tools:node="remove" />
+        <service android:name=".PlaybackService" tools:node="remove" />
+        <activity
+            android:name=".PlayerPreviewActivity"
+            android:exported="true"
+            android:screenOrientation="unspecified"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

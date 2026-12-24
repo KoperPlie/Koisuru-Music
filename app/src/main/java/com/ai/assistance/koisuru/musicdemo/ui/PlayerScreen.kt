@@ -1,6 +1,5 @@
 package com.ai.assistance.koisuru.musicdemo.ui
 
-import android.net.Uri
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
@@ -13,13 +12,12 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -36,18 +34,25 @@ import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
+import androidx.core.graphics.drawable.toBitmap
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -57,11 +62,12 @@ import coil.compose.AsyncImage
 import coil.compose.AsyncImagePainter
 import coil.compose.rememberAsyncImagePainter
 import coil.request.ImageRequest
-import coil.size.Precision
 import coil.size.Scale
 import com.ai.assistance.koisuru.musicdemo.*
 import kotlin.math.absoluteValue
-import kotlin.math.abs
+import kotlin.math.roundToInt
+
+private const val ARTWORK_DURATION = 460
 
 private enum class PlayerPane { COVER, LYRICS, QUEUE }
 
@@ -76,19 +82,19 @@ fun PlayerScreen(
     onAddToPlaylist: (Track) -> Unit,
     onTrackDetails: (Track) -> Unit,
     onArtistDetails: (MusicArtist) -> Unit,
-    customBackgroundUri: String? = null,
-    manageStatusBarIcons: Boolean = true,
+    listeningTogether: ListeningTogetherState? = null,
+    onToggleListeningTogether: (() -> Unit)? = null,
 ) {
     val track = state.current ?: return
     val view = LocalView.current
-    DisposableEffect(view, manageStatusBarIcons) {
+    DisposableEffect(view) {
         val bars = view.context.playerActivity()?.window?.let { WindowCompat.getInsetsController(it, view) }
         val status = bars?.isAppearanceLightStatusBars
         val navigation = bars?.isAppearanceLightNavigationBars
-        if (manageStatusBarIcons) bars?.isAppearanceLightStatusBars = false
+        bars?.isAppearanceLightStatusBars = false
         bars?.isAppearanceLightNavigationBars = false
         onDispose {
-            if (manageStatusBarIcons && status != null) bars.isAppearanceLightStatusBars = status
+            if (status != null) bars.isAppearanceLightStatusBars = status
             if (navigation != null) bars.isAppearanceLightNavigationBars = navigation
         }
     }
@@ -100,7 +106,16 @@ fun PlayerScreen(
         lyricsVisible -> PlayerPane.LYRICS
         else -> PlayerPane.COVER
     }
-    // Keep both scroll positions outside AnimatedContent. A new play order starts on the current song.
+    val thumbnail = pane != PlayerPane.COVER
+    val progress by animateFloatAsState(
+        if (thumbnail) 1f else 0f, tween(ARTWORK_DURATION, easing = FastOutSlowInEasing),
+        label = "album-to-header",
+    )
+    // Fade out the actual outgoing page, including when closing the queue directly to the cover.
+    var lastDetail by remember { mutableStateOf(pane) }
+    if (thumbnail) SideEffect { lastDetail = pane }
+    val detailPane = if (thumbnail || progress == 0f) pane else lastDetail
+    // Keep both scroll positions outside the pane transition. A new play order starts on the current song.
     val queueList = rememberSaveable(state.queue, saver = LazyListState.Saver) {
         LazyListState(firstVisibleItemIndex = state.queueIndex.coerceAtLeast(0))
     }
@@ -193,16 +208,20 @@ fun PlayerScreen(
                 alpha = 1f - (pageOffset / size.height.coerceAtLeast(1f)).coerceIn(0f, .35f)
             }
             .background(Color(0xff192b2b))) {
-        Crossfade(customBackgroundUri to track.coverUrl, Modifier.fillMaxSize(), tween(580), label = "album-light") { (custom, url) ->
-            PlayerBackground(url, custom)
+        Crossfade(track.coverUrl, Modifier.fillMaxSize(), tween(580), label = "album-light") { url ->
+            PlayerBackground(url)
         }
         BoxWithConstraints(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().clipToBounds()) {
             val wide = maxWidth > maxHeight * 1.2f && maxWidth > 520.dp
             val compact = maxHeight < 620.dp
             val inset = (maxWidth * 0.079f).coerceIn(20.dp, if (wide) 32.dp else 48.dp)
-            val bottom = if (wide) 0.dp else (maxHeight * .30f).coerceIn(if (compact) 144.dp else 182.dp, 290.dp)
-            val overlayHeight = if (wide) (maxHeight * .48f).coerceIn(132.dp, 200.dp) else bottom
-            val lyricsMode = (if (wide) !queueVisible else pane == PlayerPane.LYRICS) && state.lyrics.isNotEmpty()
+            // Preserve the vertical position of the original player header after
+            // removing its visible drag bar. The space stays transparent and
+            // non-interactive, so no return affordance is added back.
+            val topSpacing = if (compact || wide) 24.dp else 34.dp
+            val bottom = if (wide) (maxHeight * .48f).coerceIn(132.dp, 200.dp)
+                else (maxHeight * .325f).coerceIn(if (compact) 144.dp else 182.dp, 290.dp)
+            val lyricsMode = pane == PlayerPane.LYRICS && state.lyrics.isNotEmpty()
             var controlsVisible by remember { mutableStateOf(true) }
             var lyricsScrolling by remember { mutableStateOf(false) }
             LaunchedEffect(lyricsMode, lyricsScrolling, track.id) {
@@ -217,157 +236,146 @@ fun PlayerScreen(
                 }
             }
             val onLyricsScrolling: (Boolean) -> Unit = { lyricsScrolling = it }
-            val controlsTargetHeight = if (wide) overlayHeight else bottom
+            val showControls = !lyricsMode || controlsVisible
             val animatedControlsHeight by animateDpAsState(
-                targetValue = if (controlsVisible) controlsTargetHeight else 0.dp,
+                targetValue = if (showControls) bottom else 0.dp,
                 animationSpec = tween(
                     durationMillis = 360,
-                    delayMillis = if (controlsVisible) 0 else 260,
+                    delayMillis = if (showControls) 0 else 260,
                 ),
                 label = "controls-height",
             )
             val animatedControlsAlpha by animateFloatAsState(
-                targetValue = if (controlsVisible) 1f else 0f,
+                targetValue = if (showControls) 1f else 0f,
                 animationSpec = tween(
-                    durationMillis = if (controlsVisible) 220 else 260,
-                    delayMillis = if (controlsVisible) 180 else 0,
+                    durationMillis = if (showControls) 220 else 260,
+                    delayMillis = if (showControls) 180 else 0,
                 ),
                 label = "controls-alpha",
             )
-            val dockHeight = if (lyricsMode) animatedControlsHeight else controlsTargetHeight
-            val dockAlpha = if (lyricsMode) animatedControlsAlpha else 1f
-            val header: @Composable (Boolean) -> Unit = { headerCompact ->
-                SongHeader(
-                    track, state, headerCompact, lyricsVisible, onArtwork = {
-                        if (queueVisible) queueVisible = false
-                        else if (!lyricsVisible) onLyricsVisibleChange(true)
-                    },
+            val panelWidth = minOf(maxWidth, if (wide) 960.dp else 620.dp)
+            val artworkWidth = if (wide) panelWidth * .45f else panelWidth
+            // Both ends of the transition use the same decoded image, even when opened on lyrics.
+            val pixels = with(LocalDensity.current) { artworkWidth.roundToPx().coerceAtLeast(1) }
+            val artwork = rememberPlayerArtwork(track, pixels)
+            val coverAccent = rememberArtworkAccentColor(artwork)
+            val info: @Composable (Boolean) -> Unit = { onCover ->
+                SongInfo(
+                    track, state, compact || wide, onCover,
                     onTrackDetails = { onTrackDetails(track) },
                     onArtistDetails = { artist -> onArtistDetails(artist) },
                     onLike = { withAccount { controller.toggleLike(track) } },
                     onAdd = { withAccount { onAddToPlaylist(track) } },
+                    // The ordinary lyrics header follows the old left-aligned Row.
+                    // Centering is reserved for the title row above together mode.
+                    centerMetadata = !onCover && listeningTogether?.connected == true,
                 )
             }
-            val controls: @Composable (Modifier) -> Unit = { modifier ->
-                PlayerControls(state, controller, lyricsVisible, queueVisible, ::toggleLyrics,
-                    ::toggleQueue, { qualityOpen = true }, modifier)
-            }
+            val coverSide = if (wide) artworkWidth else 0.dp
+            val coverBottomGap = if (wide) ((maxHeight - bottom - 68.dp) / 2).coerceAtLeast(0.dp) else 0.dp
+            val dockStart = coverSide * (1f - progress)
+            val dockGap = coverBottomGap * (1f - progress)
+            val togetherState = listeningTogether?.copy(
+                playing = state.playWhenReady || state.playing,
+                accentColor = coverAccent,
+            )
+            val lyricsOverlap = if (pane == PlayerPane.LYRICS && togetherState?.connected == true) 96.dp else 0.dp
+
             Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
-                Box(Modifier.fillMaxWidth().height(if (compact || wide) 24.dp else 34.dp)
-                    .clickable(role = Role.Button, onClickLabel = "收起播放器", onClick = onClose)
-                    , contentAlignment = Alignment.Center) {
-                    Box(Modifier.size(36.dp, 4.dp).clip(CircleShape).background(Color.White.copy(.27f)))
-                }
-                if (wide) {
-                    Box(Modifier.fillMaxWidth().padding(horizontal = inset)) { header(true) }
-                    Spacer(Modifier.height(6.dp))
-                    if (queueVisible) {
-                        Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                            key(queueVisit) {
-                                PlayerQueue(
-                                    state, controller, queueList, historyList,
-                                    Modifier.widthIn(max = 620.dp).fillMaxSize().padding(horizontal = inset),
+                Spacer(Modifier.fillMaxWidth().height(topSpacing))
+                togetherState?.let { together ->
+                    AnimatedVisibility(
+                        visible = together.connected,
+                        modifier = Modifier.width(panelWidth).zIndex(1f),
+                        enter = fadeIn(tween(300)) + expandVertically(tween(380)),
+                        exit = fadeOut(tween(220)) + shrinkVertically(tween(320)),
+                    ) {
+                        AnimatedContent(
+                            targetState = pane == PlayerPane.LYRICS,
+                            modifier = Modifier.fillMaxWidth(),
+                            transitionSpec = {
+                                (fadeIn(tween(300)) + slideInVertically(tween(360)) { if (targetState) it / 5 else -it / 5 })
+                                    .togetherWith(fadeOut(tween(220)) + slideOutVertically(tween(300)) { if (targetState) -it / 5 else it / 5 })
+                                    .using(SizeTransform(clip = false))
+                            },
+                            label = "together-song-order",
+                        ) { lyricsPage ->
+                            Column(Modifier.fillMaxWidth()) {
+                                if (lyricsPage) {
+                                    Box(
+                                        Modifier.fillMaxWidth().height(66.dp).padding(horizontal = inset),
+                                        contentAlignment = Alignment.Center,
+                                    ) { info(false) }
+                                }
+                                ListeningTogetherHeader(
+                                    state = together,
+                                    audioSpectrum = null,
+                                    modifier = Modifier.fillMaxWidth().height(78.dp),
                                 )
                             }
-                        }
-                        ControlsDock(
-                            height = overlayHeight,
-                            contentHeight = overlayHeight,
-                            alpha = 1f,
-                            maxWidth = 960.dp,
-                            horizontalInset = inset,
-                        ) { modifier -> controls(modifier) }
-                    } else {
-                        // Landscape: cover on the left, lyrics on the right. Controls occupy their
-                        // own dock below, so lyrics never show underneath the buttons while visible.
-                        Column(Modifier.weight(1f).fillMaxWidth()) {
-                            Box(Modifier.weight(1f).fillMaxWidth()) {
-                                Row(Modifier.fillMaxSize().padding(horizontal = inset),
-                                    horizontalArrangement = Arrangement.spacedBy(20.dp)) {
-                                    SwipableCover(
-                                        track, state, controller,
-                                        gestureEnabled = true,
-                                        artworkInset = 8.dp,
-                                        modifier = Modifier.weight(1f).fillMaxHeight(),
-                                    )
-                                    Box(Modifier.weight(1f).fillMaxHeight()) {
-                                        key(track.id) {
-                                            LyricViewport(
-                                                state,
-                                                Modifier.fillMaxSize().padding(horizontal = 6.dp),
-                                                onSeek = { controller.seek(it - state.trialStartMs) },
-                                                onScrollingChanged = onLyricsScrolling,
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                            ControlsDock(
-                                height = dockHeight,
-                                contentHeight = overlayHeight,
-                                alpha = dockAlpha,
-                                maxWidth = 960.dp,
-                                horizontalInset = inset,
-                            ) { modifier -> controls(modifier) }
                         }
                     }
-                } else {
-                    Box(Modifier.fillMaxWidth().widthIn(max = 620.dp).padding(horizontal = inset)) { header(compact) }
-                    Spacer(Modifier.height(if (compact) 8.dp else 16.dp))
-                    when (pane) {
-                        PlayerPane.QUEUE -> {
-                            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                }
+                Box(Modifier.width(panelWidth).weight(1f)) {
+                    AlbumAndDetails(
+                        progress = progress,
+                        wide = wide,
+                        compact = compact,
+                        inset = inset,
+                        coverSide = coverSide,
+                        coverBottom = bottom + coverBottomGap,
+                        dockHeight = if (queueVisible) bottom else animatedControlsHeight,
+                        togetherActive = togetherState?.connected == true,
+                        lyricsOverlap = lyricsOverlap,
+                        info = { onCover ->
+                            if (!onCover && pane == PlayerPane.LYRICS && togetherState?.connected == true) {
+                                // Keep the measured thumbnail slot during the transition while the
+                                // visible title row is rendered above the shared together header.
+                                Box(Modifier.fillMaxWidth().graphicsLayer { alpha = 0f }) { info(onCover) }
+                            } else info(onCover)
+                        },
+                        artwork = {
+                            SwipableCover(
+                                artwork, state, controller, gestureEnabled = !thumbnail, progress = progress,
+                                onArtwork = ::toggleLyrics,
+                                artworkLabel = when (pane) {
+                                    PlayerPane.QUEUE -> "收起播放列表"
+                                    PlayerPane.LYRICS -> "显示专辑封面"
+                                    PlayerPane.COVER -> "显示歌词"
+                                },
+                            )
+                        },
+                        details = {
+                            if (detailPane == PlayerPane.QUEUE) {
                                 key(queueVisit) {
-                                    PlayerQueue(
-                                        state, controller, queueList, historyList,
-                                        Modifier.widthIn(max = 620.dp).fillMaxSize().padding(horizontal = inset),
-                                    )
+                                    PlayerQueue(state, controller, queueList, historyList, Modifier.fillMaxSize())
                                 }
-                            }
-                            ControlsDock(
-                                height = bottom,
-                                contentHeight = bottom,
-                                alpha = 1f,
-                                maxWidth = 620.dp,
-                                horizontalInset = inset,
-                            ) { modifier -> controls(modifier) }
-                        }
-                        PlayerPane.COVER -> {
-                            Box(Modifier.weight(1f).fillMaxWidth()) {
-                                SwipableCover(
-                                    track, state, controller,
-                                    gestureEnabled = pane == PlayerPane.COVER,
-                                    artworkInset = inset,
-                                )
-                            }
-                            ControlsDock(
-                                height = bottom,
-                                contentHeight = bottom,
-                                alpha = 1f,
-                                maxWidth = 620.dp,
-                                horizontalInset = inset,
-                            ) { modifier -> controls(modifier) }
-                        }
-                        PlayerPane.LYRICS -> {
-                            Column(Modifier.weight(1f).fillMaxWidth()) {
-                                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                                    key(track.id) {
+                            } else if (detailPane == PlayerPane.LYRICS) {
+                                key(track.id) {
+                                    Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
                                         LyricViewport(
-                                            state,
-                                            Modifier.widthIn(max = 620.dp).fillMaxSize().padding(horizontal = inset),
+                                            state, Modifier.widthIn(max = 620.dp).weight(1f).fillMaxWidth(),
                                             onSeek = { controller.seek(it - state.trialStartMs) },
                                             onScrollingChanged = onLyricsScrolling,
+                                            togetherActive = togetherState?.connected == true,
+                                            topFadeHeight = lyricsOverlap,
                                         )
                                     }
                                 }
-                                ControlsDock(
-                                    height = dockHeight,
-                                    contentHeight = bottom,
-                                    alpha = dockAlpha,
-                                    maxWidth = 620.dp,
-                                    horizontalInset = inset,
-                                ) { modifier -> controls(modifier) }
                             }
+                        },
+                    )
+                    Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(start = dockStart, bottom = dockGap)) {
+                        ControlsDock(
+                            height = animatedControlsHeight,
+                            contentHeight = bottom,
+                            alpha = animatedControlsAlpha,
+                            maxWidth = panelWidth,
+                            horizontalInset = inset,
+                        ) { modifier ->
+                            PlayerControls(state, controller, lyricsVisible, queueVisible, ::toggleLyrics,
+                                ::toggleQueue, { qualityOpen = true }, modifier,
+                                onToggleListeningTogether, listeningTogether?.connected == true)
                         }
                     }
                 }
@@ -387,13 +395,94 @@ fun PlayerScreen(
     if (qualityOpen) QualitySheet(state, controller) { qualityOpen = false }
 }
 
+/**
+ * Measure the two text rows before placing the single artwork. Its endpoints depend on the
+ * actual font heights, but the cover endpoint never depends on the retracting lyrics controls.
+ */
+@Composable
+private fun AlbumAndDetails(
+    progress: Float,
+    wide: Boolean,
+    compact: Boolean,
+    inset: Dp,
+    coverSide: Dp,
+    coverBottom: Dp,
+    dockHeight: Dp,
+    togetherActive: Boolean,
+    lyricsOverlap: Dp,
+    info: @Composable (Boolean) -> Unit,
+    artwork: @Composable () -> Unit,
+    details: @Composable () -> Unit,
+) {
+    val thumbnail = if (compact || wide) 44.dp else 56.dp
+    val coverAlpha = (1f - progress * 3f).coerceIn(0f, 1f)
+    val detailAlpha = ((progress - .70f) / .30f).coerceIn(0f, 1f)
+    val headerAlpha = ((progress - .84f) / .16f).coerceIn(0f, 1f)
+    Layout(
+        modifier = Modifier.fillMaxSize(),
+        content = {
+            Box { info(true) }
+            Box { info(false) }
+            Box(contentAlignment = Alignment.TopCenter) { details() }
+            Box { artwork() }
+        },
+    ) { children, constraints ->
+        val w = constraints.maxWidth
+        val h = constraints.maxHeight
+        val side = coverSide.roundToPx()
+        val margin = inset.roundToPx()
+        val rowWidth = (w - 2 * margin).coerceAtLeast(0)
+        val infoBottom = h - coverBottom.roundToPx() - (if (wide) 6.dp else if (compact) 2.dp else 10.dp).roundToPx()
+        val lower = children[0].measure(Constraints.fixedWidth((rowWidth - side).coerceAtLeast(0))
+            .copy(maxHeight = infoBottom.coerceAtLeast(0)))
+        val titleGap = 11.dp.roundToPx()
+        val thumbnailPx = thumbnail.roundToPx()
+        val upperWidth = if (togetherActive) rowWidth
+        else (rowWidth - thumbnailPx - titleGap).coerceAtLeast(0)
+        val upper = children[1].measure(Constraints.fixedWidth(upperWidth).copy(maxHeight = h))
+        // Together mode already renders the title row above the shared header.
+        // Let lyrics occupy the space immediately below that header.
+        val detailTop = if (lyricsOverlap > 0.dp) -lyricsOverlap.roundToPx() else if (togetherActive) 0 else {
+            upper.height + (if (compact || wide) 8.dp else 16.dp).roundToPx()
+        }
+        val page = children[2].measure(Constraints.fixed(rowWidth, (h - detailTop - dockHeight.roundToPx()).coerceAtLeast(0)))
+        val infoY = (infoBottom - lower.height).coerceAtLeast(0)
+        val artMargin = if (wide) 12.dp.roundToPx() else (w * .06f).roundToInt()
+        val largeWidth = ((if (wide) side else w) - 2 * artMargin).coerceAtLeast(1)
+        val largeHeight = ((if (wide) h else infoY) - 16.dp.roundToPx()).coerceAtLeast(1)
+        val small = thumbnailPx.coerceAtMost(upper.height).coerceAtLeast(1)
+        // The ordinary lyrics page keeps the cover thumbnail beside the title.
+        // Together mode moves that information above the shared header, so its
+        // thumbnail fades out during the same transition.
+        val thumbnailAlpha = if (togetherActive) {
+            ((1f - progress) / .12f).coerceIn(0f, 1f)
+        } else {
+            1f
+        }
+        fun between(from: Int, to: Int) = (from + (to - from) * progress).roundToInt()
+        val art = children[3].measure(Constraints.fixed(between(largeWidth, small), between(largeHeight, small)))
+        val artX = between(artMargin, margin)
+        layout(w, h) {
+            if (coverAlpha > 0f) lower.placeRelativeWithLayer(side + margin, infoY) { alpha = coverAlpha }
+            if (headerAlpha > 0f) {
+                val upperX = if (togetherActive) artX + art.width - small else artX + art.width + titleGap
+                upper.placeRelativeWithLayer(upperX, 0) { alpha = headerAlpha }
+            }
+            if (detailAlpha > 0f) page.placeRelativeWithLayer(margin, detailTop) { alpha = detailAlpha }
+            art.placeRelativeWithLayer(artX, between(8.dp.roundToPx(), (upper.height - small) / 2)) {
+                alpha = thumbnailAlpha
+            }
+        }
+    }
+}
+
 @Composable
 private fun ControlsDock(
-    height: androidx.compose.ui.unit.Dp,
-    contentHeight: androidx.compose.ui.unit.Dp,
+    height: Dp,
+    contentHeight: Dp,
     alpha: Float,
-    maxWidth: androidx.compose.ui.unit.Dp,
-    horizontalInset: androidx.compose.ui.unit.Dp,
+    maxWidth: Dp,
+    horizontalInset: Dp,
     content: @Composable (Modifier) -> Unit,
 ) {
     Box(
@@ -401,7 +490,8 @@ private fun ControlsDock(
         contentAlignment = Alignment.BottomCenter,
     ) {
         Box(
-            Modifier.fillMaxWidth().height(contentHeight).graphicsLayer { this.alpha = alpha },
+            Modifier.fillMaxWidth().wrapContentHeight(Alignment.Bottom, unbounded = true)
+                .height(contentHeight).graphicsLayer { this.alpha = alpha },
             contentAlignment = Alignment.Center,
         ) {
             content(Modifier.widthIn(max = maxWidth).fillMaxSize().padding(horizontal = horizontalInset))
@@ -410,30 +500,44 @@ private fun ControlsDock(
 }
 
 @Composable
-private fun SongHeader(
-    track: Track, state: MusicState, compact: Boolean, lyricsVisible: Boolean, onArtwork: () -> Unit,
+private fun SongInfo(
+    track: Track, state: MusicState, compact: Boolean, onCover: Boolean,
     onTrackDetails: () -> Unit, onArtistDetails: (MusicArtist) -> Unit,
     onLike: () -> Unit, onAdd: () -> Unit,
+    centerMetadata: Boolean,
 ) {
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Crossfade(track, Modifier.weight(1f), tween(270), label = "song-info") { song ->
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(11.dp)) {
-                PlayerArtwork(song, Modifier.size(if (compact) 44.dp else 56.dp)
-                    .clip(RoundedCornerShape(7.dp)).clickable(
-                        onClickLabel = if (lyricsVisible) "专辑封面，使用左下角按钮返回" else "查看歌词",
-                        onClick = onArtwork,
-                    ), 7)
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(song.title, color = Color.White, fontSize = if (compact) 16.sp else 18.sp,
-                        fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.clickable(onClick = onTrackDetails))
-                    val artist = artistForTrack(song, state.platform)
-                    Text(song.artists, color = Color.White.copy(.58f), fontSize = if (compact) 14.sp else 16.sp,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        modifier = if (artist != null) Modifier.clickable { onArtistDetails(artist) } else Modifier)
-                }
+    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        Crossfade(
+            track,
+            Modifier.fillMaxWidth().then(if (centerMetadata) Modifier.padding(horizontal = 44.dp) else Modifier.padding(end = 88.dp)),
+            tween(270),
+            label = "song-info",
+        ) { song ->
+            Column(
+                Modifier.fillMaxWidth(),
+                horizontalAlignment = if (centerMetadata) Alignment.CenterHorizontally else Alignment.Start,
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                val marquee = if (onCover) Modifier.basicMarquee() else Modifier
+                Text(
+                    song.title, color = Color.White,
+                    fontSize = if (compact) 16.sp else if (onCover) 21.sp else 18.sp,
+                    fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    textAlign = if (centerMetadata) androidx.compose.ui.text.style.TextAlign.Center else androidx.compose.ui.text.style.TextAlign.Start,
+                    modifier = Modifier.fillMaxWidth().clickable(onClick = onTrackDetails).then(marquee),
+                )
+                val artist = artistForTrack(song, state.platform)
+                Text(
+                    song.artists, color = Color.White.copy(.58f),
+                    fontSize = if (compact) 14.sp else if (onCover) 18.sp else 16.sp,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    textAlign = if (centerMetadata) androidx.compose.ui.text.style.TextAlign.Center else androidx.compose.ui.text.style.TextAlign.Start,
+                    modifier = Modifier.fillMaxWidth().then(
+                        if (artist != null) Modifier.clickable { onArtistDetails(artist) } else Modifier),
+                )
             }
         }
+        Row(Modifier.align(Alignment.CenterEnd), verticalAlignment = Alignment.CenterVertically) {
         val liked = state.likedIds?.contains(track.id) == true
         val busy = state.savingTrackId == track.id
         HeaderAction(onLike, state.savingTrackId == null, busy && state.savingPlaylistId == null) {
@@ -448,6 +552,7 @@ private fun SongHeader(
         }
         HeaderAction(onAdd, state.savingTrackId == null, busy && state.savingPlaylistId != null) {
             Icon(Icons.Rounded.Add, "收藏到歌单", Modifier.size(23.dp), tint = Color.White)
+        }
         }
     }
 }
@@ -466,12 +571,13 @@ private fun HeaderAction(onClick: () -> Unit, enabled: Boolean, busy: Boolean, c
 
 @Composable
 private fun SwipableCover(
-    track: Track,
+    artwork: AlbumArtwork,
     state: MusicState,
     controller: MusicController,
     gestureEnabled: Boolean,
-    artworkInset: androidx.compose.ui.unit.Dp,
-    modifier: Modifier = Modifier,
+    progress: Float,
+    artworkLabel: String,
+    onArtwork: () -> Unit,
 ) {
     var drag by remember { mutableFloatStateOf(0f) }
     var direction by remember { mutableIntStateOf(1) }
@@ -481,8 +587,8 @@ private fun SwipableCover(
         spring(stiffness = 180f),
         label = "cover-scale",
     )
-    Box(modifier.fillMaxSize().pointerInput(
-        track.id, state.canSkipBack, state.canSkipForward, gestureEnabled,
+    Box(Modifier.fillMaxSize().pointerInput(
+        artwork.trackId, state.canSkipBack, state.canSkipForward, gestureEnabled,
     ) {
         if (!gestureEnabled) return@pointerInput
         val threshold = minOf(size.width * .16f, 58.dp.toPx())
@@ -503,38 +609,36 @@ private fun SwipableCover(
             }
         } finally { drag = 0f }
     }, contentAlignment = Alignment.Center) {
-        AnimatedContent(track, modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center,
+        AnimatedContent(artwork, modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center,
             transitionSpec = {
                 (slideInHorizontally(tween(360)) { it * direction } + fadeIn(tween(240)))
                     .togetherWith(slideOutHorizontally(tween(330)) { -it * direction } + fadeOut(tween(240)))
                     .using(SizeTransform(clip = false))
             }, label = "album-swipe") { song ->
-            PlayerArtwork(song, Modifier.widthIn(max = 620.dp).fillMaxWidth().padding(horizontal = artworkInset)
-                .fillMaxHeight(.91f).graphicsLayer {
-                scaleX = coverScale
-                scaleY = coverScale
+            PlayerArtwork(song, Modifier.fillMaxSize().graphicsLayer {
+                scaleX = coverScale + (1f - coverScale) * progress
+                scaleY = scaleX
                 translationX = offset * .62f
                 rotationZ = offset / size.width.coerceAtLeast(1f) * 4
                 alpha = 1f - (offset.absoluteValue / size.width.coerceAtLeast(1f)).coerceAtMost(.4f)
-            }, corner = 20)
+            }, artworkLabel, onArtwork)
         }
     }
 }
 
 @Composable
-private fun PlayerBackground(url: String, customUri: String?) {
+private fun PlayerBackground(url: String) {
     val context = LocalContext.current
-    val backgroundSource = customUri?.takeIf(String::isNotBlank) ?: url
     Box(Modifier.fillMaxSize().background(Brush.linearGradient(
         listOf(Color(0xff405052), Color(0xff213e3b), Color(0xff573e2d), Color(0xff20363b))))) {
-        if (backgroundSource.isNotBlank()) {
+        if (url.isNotBlank()) {
             // Downsample first so even pre-Android 12 devices get diffuse album colours.
-            val model = remember(backgroundSource, context) {
-                ImageRequest.Builder(context).data(
-                    if (backgroundSource.startsWith("content://")) Uri.parse(backgroundSource) else backgroundSource,
-                ).size(10, 10).precision(Precision.EXACT).build()
+            val model = remember(url, context) {
+                ImageRequest.Builder(context).data(url).size(10, 10).build()
             }
-            AsyncImage(model, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize()
+            val saturation = remember { ColorMatrix().apply { setToSaturation(1.22f) } }
+            AsyncImage(model, null, contentScale = ContentScale.Crop,
+                colorFilter = ColorFilter.colorMatrix(saturation), modifier = Modifier.fillMaxSize()
                 .graphicsLayer { scaleX = 1.3f; scaleY = 1.3f; alpha = .73f }.blur(68.dp))
         }
         Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(
@@ -543,29 +647,54 @@ private fun PlayerBackground(url: String, customUri: String?) {
     }
 }
 
+private data class AlbumArtwork(val trackId: Long, val url: String, val painter: AsyncImagePainter)
+
 @Composable
-private fun PlayerArtwork(track: Track, modifier: Modifier, corner: Int) {
-    BoxWithConstraints(modifier, contentAlignment = Alignment.Center) {
-        val context = LocalContext.current
-        val width = constraints.maxWidth.coerceAtLeast(1)
-        val height = constraints.maxHeight.coerceAtLeast(1)
-        val request = remember(context, track.coverUrl, width, height) {
-            ImageRequest.Builder(context).data(track.coverUrl.takeIf { it.isNotBlank() })
-                .size(width, height).scale(Scale.FIT).build()
+private fun rememberPlayerArtwork(track: Track, pixels: Int): AlbumArtwork {
+    val context = LocalContext.current
+    val request = remember(context, track.coverUrl, pixels) {
+        ImageRequest.Builder(context).data(track.coverUrl.takeIf { it.isNotBlank() })
+            .size(pixels, pixels).scale(Scale.FIT).build()
+    }
+    val painter = key(request) { rememberAsyncImagePainter(request, contentScale = ContentScale.Fit) }
+    return remember(track.id, track.coverUrl, painter) { AlbumArtwork(track.id, track.coverUrl, painter) }
+}
+
+@Composable
+private fun rememberArtworkAccentColor(artwork: AlbumArtwork): Color {
+    val fallback = MaterialTheme.colorScheme.primary
+    var color by remember(artwork.trackId) { mutableStateOf(fallback) }
+    val drawable = (artwork.painter.state as? AsyncImagePainter.State.Success)?.result?.drawable
+    LaunchedEffect(artwork.trackId, drawable) {
+        if (drawable != null) {
+            runCatching {
+                val sample = drawable.toBitmap(width = 36, height = 36)
+                val pixels = IntArray(sample.width * sample.height)
+                sample.getPixels(pixels, 0, sample.width, 0, 0, sample.width, sample.height)
+                BackgroundThemeColor.fromPixels(pixels)?.toInt()?.let { Color(it) }
+            }.getOrNull()?.let { color = it }
         }
-        val painter = rememberAsyncImagePainter(request, contentScale = ContentScale.Fit)
-        val drawable = (painter.state as? AsyncImagePainter.State.Success)?.result?.drawable
-        // Size the rounded artwork frame to the fitted image, including portrait and landscape covers.
-        val aspect = if (drawable != null && drawable.intrinsicWidth > 0 && drawable.intrinsicHeight > 0) {
-            drawable.intrinsicWidth.toFloat() / drawable.intrinsicHeight
-        } else 1f
-        val shape = RoundedCornerShape(corner.dp)
+    }
+    return color
+}
+
+@Composable
+private fun PlayerArtwork(artwork: AlbumArtwork, modifier: Modifier, label: String, onClick: () -> Unit) {
+    val painter = artwork.painter
+    val drawable = (painter.state as? AsyncImagePainter.State.Success)?.result?.drawable
+    val aspect = if (drawable != null && drawable.intrinsicWidth > 0 && drawable.intrinsicHeight > 0) {
+        drawable.intrinsicWidth.toFloat() / drawable.intrinsicHeight
+    } else 1f
+    Box(modifier, contentAlignment = Alignment.Center) {
+        // Keep corners proportional to the fitted image throughout the transition.
+        val shape = RoundedCornerShape(percent = 5)
         Box(Modifier.aspectRatio(aspect).clip(shape)
+            .clickable(role = Role.Button, onClickLabel = label, onClick = onClick)
             .background(Brush.linearGradient(listOf(Color(0xff596273), Color(0xff283a48))))
             .border(.8.dp, Color.White.copy(.15f), shape), contentAlignment = Alignment.Center) {
             if (drawable != null) {
                 Image(painter, null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
-            } else if (track.coverUrl.isBlank() || painter.state is AsyncImagePainter.State.Error) {
+            } else if (artwork.url.isBlank() || painter.state is AsyncImagePainter.State.Error) {
                 Icon(Icons.Rounded.MusicNote, null, tint = Color.White.copy(.32f), modifier = Modifier.fillMaxSize(.35f))
             }
         }

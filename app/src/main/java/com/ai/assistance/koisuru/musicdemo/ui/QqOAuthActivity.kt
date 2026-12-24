@@ -20,6 +20,7 @@ import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.lifecycle.lifecycleScope
 import com.ai.assistance.koisuru.musicdemo.MainActivity
+import com.ai.assistance.koisuru.musicdemo.MusicPluginNavigation
 import com.ai.assistance.koisuru.musicdemo.data.QqRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -37,6 +38,9 @@ class QqOAuthActivity : ComponentActivity() {
         ?: getSharedPreferences(PENDING_PREFS, MODE_PRIVATE).getString(KEY_STATE, "").orEmpty()
     private val loginType get() = if (intent.hasExtra(EXTRA_LOGIN_TYPE)) intent.getIntExtra(EXTRA_LOGIN_TYPE, 1)
         else getSharedPreferences(PENDING_PREFS, MODE_PRIVATE).getInt(KEY_LOGIN_TYPE, 1)
+    private val pluginNavigationSession get() = if (intent.hasExtra(EXTRA_PLUGIN_NAVIGATION_SESSION)) {
+        intent.getStringExtra(EXTRA_PLUGIN_NAVIGATION_SESSION)
+    } else getSharedPreferences(PENDING_PREFS, MODE_PRIVATE).getString(KEY_PLUGIN_NAVIGATION_SESSION, null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -58,7 +62,8 @@ class QqOAuthActivity : ComponentActivity() {
             return
         }
         getSharedPreferences(PENDING_PREFS, MODE_PRIVATE).edit()
-            .putString(KEY_STATE, state).putInt(KEY_LOGIN_TYPE, loginType).apply()
+            .putString(KEY_STATE, state).putInt(KEY_LOGIN_TYPE, loginType)
+            .putString(KEY_PLUGIN_NAVIGATION_SESSION, pluginNavigationSession).apply()
         window.statusBarColor = Color.WHITE
         window.navigationBarColor = Color.WHITE
         window.decorView.systemUiVisibility = android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or android.view.View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
@@ -197,6 +202,7 @@ class QqOAuthActivity : ComponentActivity() {
     }
 
     private fun handleExternalCallback(uri: Uri) {
+        val returnSession = pluginNavigationSession
         buildLayout()
         webView.visibility = android.view.View.GONE
         status.text = "正在验证授权并返回应用"
@@ -207,7 +213,9 @@ class QqOAuthActivity : ComponentActivity() {
                 val credential = if (loginType == 2) repository.exchangeWechatOAuthCode(code) else repository.exchangeOAuthCode(code)
                 repository.saveCredential(credential)
                 getSharedPreferences(PENDING_PREFS, MODE_PRIVATE).edit().clear().apply()
-                startActivity(Intent(this@QqOAuthActivity, MainActivity::class.java).putExtra(EXTRA_OPEN_QQ_PLATFORM, true).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+                if (!MusicPluginNavigation.returnFromQq(returnSession)) {
+                    startActivity(Intent(this@QqOAuthActivity, MainActivity::class.java).putExtra(EXTRA_OPEN_QQ_PLATFORM, true).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+                }
                 finish()
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (failure: Exception) { status.text = failure.message ?: "授权回传失败，请重试" }
@@ -225,12 +233,15 @@ class QqOAuthActivity : ComponentActivity() {
         const val EXTRA_OPEN_QQ_PLATFORM = "open_qq_music_platform"
         private const val EXTRA_URL = "qq_oauth_url"
         private const val EXTRA_STATE = "qq_oauth_state"
+        private const val EXTRA_PLUGIN_NAVIGATION_SESSION = "qq_oauth_plugin_navigation_session"
         private const val PENDING_PREFS = "qq_oauth_pending_login"
         private const val KEY_STATE = "state"
         private const val KEY_LOGIN_TYPE = "login_type"
+        private const val KEY_PLUGIN_NAVIGATION_SESSION = "plugin_navigation_session"
 
         fun createIntent(context: Context, url: String, state: String, loginType: Int): Intent = Intent(context, QqOAuthActivity::class.java)
             .putExtra(EXTRA_URL, url).putExtra(EXTRA_STATE, state).putExtra(EXTRA_LOGIN_TYPE, loginType)
+            .putExtra(EXTRA_PLUGIN_NAVIGATION_SESSION, MusicPluginNavigation.sessionFor(context))
 
         /** Reopens an in-progress OAuth page when the system browser role receives Tencent's ptlogin jump. */
         fun createPtloginContinuationIntent(context: Context, uri: Uri): Intent? {

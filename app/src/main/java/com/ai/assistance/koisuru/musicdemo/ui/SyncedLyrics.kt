@@ -35,6 +35,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -114,6 +115,8 @@ internal fun LyricViewport(
     modifier: Modifier = Modifier,
     onScrollingChanged: (Boolean) -> Unit = {},
     onSeek: (Long) -> Unit,
+    togetherActive: Boolean = false,
+    topFadeHeight: androidx.compose.ui.unit.Dp = 0.dp,
 ) {
     val latestOnScrolling by rememberUpdatedState(onScrollingChanged)
     DisposableEffect(Unit) { onDispose { latestOnScrolling(false) } }
@@ -183,21 +186,53 @@ internal fun LyricViewport(
         }
     }
     LaunchedEffect(active, follow, dragged, state.current?.id) {
-        if (follow && !dragged && !list.isScrollInProgress) list.animateScrollToItem(active.coerceAtLeast(0))
+        if (active >= 0 && follow && !dragged && !list.isScrollInProgress) {
+            list.animateScrollToItem(active)
+        }
     }
     BoxWithConstraints(modifier.fillMaxWidth()) {
-        val topPadding = maxHeight * 0.125f
+        val topPadding = if (togetherActive) {
+            topFadeHeight + maxHeight * 0.125f
+        } else {
+            maxHeight * 0.125f
+        }
         val lineGap = if (maxHeight < 300.dp) 14.dp else 22.dp
+        val density = LocalDensity.current
+        val visibleOffsets by remember {
+            derivedStateOf {
+                list.layoutInfo.visibleItemsInfo.associate { item -> item.index to item.offset }
+            }
+        }
+        val topBlurRangePx = with(density) {
+            if (togetherActive && topFadeHeight > 0.dp) topFadeHeight.toPx() else 110.dp.toPx()
+        }
         LazyColumn(
             state = list,
-            contentPadding = PaddingValues(top = topPadding, bottom = maxHeight * 0.78f),
+            // Leave room for the transport controls without pushing the final lines
+            // into the long, blurred tail that used to cover most of the viewport.
+            contentPadding = PaddingValues(top = topPadding, bottom = maxHeight * 0.28f),
             modifier = Modifier.fillMaxSize().graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
                 .drawWithContent {
                     drawContent()
-                    drawRect(Brush.verticalGradient(
-                        0f to Color.Transparent, 0.07f to Color.White,
-                        0.69f to Color.White, 1f to Color.Transparent,
-                    ), blendMode = BlendMode.DstIn)
+                    val mask = if (togetherActive) {
+                        val topFadeFraction = (with(density) { topFadeHeight.toPx() } /
+                            size.height.coerceAtLeast(1f)).coerceIn(0.01f, 0.45f)
+                        Brush.verticalGradient(
+                            0f to Color.Transparent,
+                            (topFadeFraction * .72f).coerceAtLeast(0.01f) to Color.White,
+                            topFadeFraction to Color.White,
+                            0.985f to Color.White,
+                            1f to Color.Transparent,
+                        )
+                    } else {
+                        Brush.verticalGradient(
+                            0f to Color.Transparent,
+                            0.045f to Color.White,
+                            0.985f to Color.White,
+                            1f to Color.Transparent,
+                        )
+                    }
+                    drawRect(mask, blendMode = BlendMode.DstIn)
                 },
             verticalArrangement = Arrangement.spacedBy(lineGap),
         ) {
@@ -220,13 +255,20 @@ internal fun LyricViewport(
                     else -> 0.92f
                 }
                 val lineScale by animateFloatAsState(scaleTarget, tween(320), label = "lyric-scale-$index")
-                val lineBlur = if (selected) 0.dp else (distance.coerceAtMost(3) * 1.15f).dp
+                val lineBlur = if (selected) 0.dp else (distance.coerceAtMost(3) * 0.72f).dp
+                val itemOffset = visibleOffsets[index]
+                val topBlurProgress = if (togetherActive && active >= 0 && itemOffset != null) {
+                    ((topBlurRangePx - itemOffset).toFloat() / topBlurRangePx).coerceIn(0f, 1f)
+                } else 0f
+                val upwardBlur = if (selected) 0.dp else (topBlurProgress * 5f).dp
+                val upwardAlpha = if (selected) 1f
+                else (1f - topBlurProgress * 0.55f).coerceIn(0.35f, 1f)
                 Column(Modifier.fillMaxWidth().graphicsLayer {
-                    alpha = opacity
+                    alpha = opacity * upwardAlpha
                     scaleX = lineScale
                     scaleY = lineScale
                     transformOrigin = TransformOrigin(0f, 0.5f)
-                }.then(if (selected) Modifier else Modifier.blur(lineBlur)).clickable(enabled = allowed) {
+                }.then(Modifier.blur(maxOf(lineBlur, upwardBlur))).clickable(enabled = allowed) {
                     follow = true
                     onSeek(line.startMs)
                 }.padding(vertical = 3.dp)) {

@@ -56,6 +56,8 @@ internal fun PlayerControls(
     onToggleQueue: () -> Unit,
     onQuality: () -> Unit,
     modifier: Modifier,
+    onToggleListeningTogether: (() -> Unit)? = null,
+    listeningTogetherActive: Boolean = false,
 ) {
     BoxWithConstraints(modifier) {
         val small = maxHeight < 185.dp
@@ -90,12 +92,21 @@ internal fun PlayerControls(
                             null, Modifier.size(24.dp), tint = tint)
                     }
                 }
-                Box(Modifier.size(48.dp).semantics {
-                    contentDescription = "一起听歌，暂未开放"
+                Box(Modifier.size(48.dp)
+                    .then(if (onToggleListeningTogether == null) Modifier else Modifier
+                        .clip(CircleShape)
+                        .clickable(role = Role.Button, onClickLabel = "切换一起听预览", onClick = onToggleListeningTogether))
+                    .semantics {
+                    contentDescription = if (onToggleListeningTogether == null) "一起听歌，暂未开放" else "一起听"
                     role = Role.Button
-                    disabled()
+                    if (onToggleListeningTogether == null) disabled()
                 }, contentAlignment = Alignment.Center) {
-                    Icon(ListenTogetherIcon, null, Modifier.size(25.dp), tint = Color.White.copy(.46f))
+                    Icon(ListenTogetherIcon, null, Modifier.size(25.dp),
+                        tint = Color.White.copy(when {
+                            onToggleListeningTogether == null -> .46f
+                            listeningTogetherActive -> .96f
+                            else -> .72f
+                        }))
                 }
                 PlayerPaneButton(if (queueVisible) "收起播放列表" else "显示播放列表", queueVisible, onToggleQueue) { tint ->
                     Icon(Icons.AutoMirrored.Rounded.List, null, Modifier.size(28.dp), tint = tint)

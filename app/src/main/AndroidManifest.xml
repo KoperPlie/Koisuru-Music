@@ -3,10 +3,25 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <application android:label="Koisuru Music" android:icon="@drawable/ic_music" android:theme="@style/AppTheme" android:allowBackup="false" android:usesCleartextTraffic="false">
-        <activity android:name=".MainActivity" android:exported="true" android:windowSoftInputMode="adjustResize">
-            <intent-filter><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.LAUNCHER" /></intent-filter>
-        </activity>
+    <application android:name=".MusicApplication" android:label="Koisuru Music" android:icon="@drawable/ic_music" android:theme="@style/AppTheme" android:allowBackup="false" android:usesCleartextTraffic="false">
+        <activity android:name=".MainActivity" android:exported="true" android:windowSoftInputMode="adjustResize" />
+        <activity
+            android:name=".diagnostics.CrashRecoveryActivity"
+            android:exported="true"
+            android:process=":crash_recovery"
+            android:taskAffinity="${applicationId}.crash_recovery"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTask"
+            android:theme="@style/CrashRecoveryTheme" />
+        <activity-alias
+            android:name=".MusicLauncher"
+            android:targetActivity=".diagnostics.CrashRecoveryActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
         <activity
             android:name=".MusicPluginActivity"
             android:exported="true"
@@ -36,5 +51,15 @@
             </intent-filter>
         </activity>
         <service android:name=".PlaybackService" android:exported="false" android:foregroundServiceType="mediaPlayback" />
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.crashlogs"
+            android:process=":crash_recovery"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/crash_file_paths" />
+        </provider>
     </application>
 </manifest>

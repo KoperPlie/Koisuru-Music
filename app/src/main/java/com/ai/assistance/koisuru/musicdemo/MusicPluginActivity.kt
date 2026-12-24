@@ -8,9 +8,13 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.core.view.WindowCompat
 import com.ai.assistance.koisuru.musicdemo.ui.MusicApp
+import com.ai.assistance.koisuru.musicdemo.diagnostics.MusicCrashReporter
+import java.util.UUID
 
 /** A separate host entry keeps the launcher activity's navigation and playback unchanged. */
 class MusicPluginActivity : ComponentActivity() {
+    private var navigationSession: String? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setResult(RESULT_CANCELED)
@@ -24,6 +28,13 @@ class MusicPluginActivity : ComponentActivity() {
             finish()
             return
         }
+        if (MusicCrashReporter.pendingCrash(this) || MusicCrashReporter.findNewSystemExit(this) != null) {
+            if (MusicCrashReporter.openRecovery(this)) {
+                finish()
+                return
+            }
+        }
+        MusicCrashReporter.phase(this, "music_plugin_initializing")
         setResult(
             RESULT_OK,
             Intent().putExtra(MusicPluginContract.EXTRA_PROTOCOL_VERSION, MusicPluginContract.PROTOCOL_VERSION),
@@ -31,7 +42,47 @@ class MusicPluginActivity : ComponentActivity() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
         window.statusBarColor = Color.TRANSPARENT
         window.navigationBarColor = Color.TRANSPARENT
+        val session = savedInstanceState?.getString(MusicPluginContract.EXTRA_NAVIGATION_SESSION)
+            ?: UUID.randomUUID().toString()
+        navigationSession = session
+        MusicPluginNavigation.register(this, session)
         val controller = MusicController.get(this)
-        setContent { MusicApp(controller, onReturnToHost = ::finish) }
+        setContent { MusicApp(controller) }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (MusicPluginContract.acceptsReturn(
+                intent.action,
+                intent.getStringExtra(MusicPluginContract.EXTRA_NAVIGATION_SESSION),
+                navigationSession,
+            )) {
+            MusicController.get(this).setPlatform(MusicPlatform.QQ)
+        }
+        // Keep the original host intent so recreation still verifies the original plugin request.
+    }
+
+    internal fun returnFromQq(session: String): Boolean {
+        if (isFinishing || isDestroyed || session != navigationSession) return false
+        return try {
+            // This activity's token places the request in its existing host task.
+            startActivity(Intent(this, MusicPluginActivity::class.java)
+                .setAction(MusicPluginContract.ACTION_RETURN_FROM_QQ)
+                .putExtra(MusicPluginContract.EXTRA_NAVIGATION_SESSION, session)
+                .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+            true
+        } catch (_: RuntimeException) {
+            false
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putString(MusicPluginContract.EXTRA_NAVIGATION_SESSION, navigationSession)
+        super.onSaveInstanceState(outState)
+    }
+
+    override fun onDestroy() {
+        navigationSession?.let { MusicPluginNavigation.unregister(this, it) }
+        super.onDestroy()
     }
 }

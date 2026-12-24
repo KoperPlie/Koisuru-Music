@@ -18,8 +18,8 @@ android {
         applicationId = "com.ai.assistance.koisuru.musicdemo"
         minSdk = 26
         targetSdk = 36
-        versionCode = 54
-        versionName = "0.1.53"
+        versionCode = 57
+        versionName = "0.1.56"
     }
     if (hasReleaseSigning) signingConfigs {
         create("release") {
@@ -30,12 +30,22 @@ android {
         }
     }
     buildTypes {
+        create("preview") {
+            initWith(getByName("release"))
+            applicationIdSuffix = ".playerpreview"
+            versionNameSuffix = "-preview"
+            matchingFallbacks += listOf("release")
+            if (hasReleaseSigning) signingConfig = signingConfigs.getByName("release")
+        }
         release {
             isMinifyEnabled = false
             if (hasReleaseSigning) signingConfig = signingConfigs.getByName("release")
         }
     }
-    buildFeatures { compose = true }
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
 }
 kotlin { compilerOptions { jvmTarget = JvmTarget.JVM_17 } }
