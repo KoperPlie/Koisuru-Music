@@ -2378,21 +2378,24 @@ class QishuiRepository(context: Context) : MusicRepository {
                     val at = start + (w.groupValues[1].toLongOrNull() ?: 0L); val len = w.groupValues[2].toLongOrNull() ?: 0L; val text = w.groupValues[4]
                     if (text.isBlank() || len <= 0) null else LyricWord(at, at + len, text)
                 }.toList()
-                LyricLine(start, start + duration, Regex("<\\d+,\\d+,\\d+>").replace(body, "").trim(), words)
+                LyricLine(start, start + duration, Regex("<\\d+,\\d+,\\d+>").replace(body, "").trim(), words) to (duration > 0L)
             } else {
                 val lrc = Regex("^\\[(\\d+):(\\d{1,2})(?:[.:](\\d{1,3}))?](.*)$").find(line.trim()) ?: return@mapNotNull null
                 val start = (lrc.groupValues[1].toLong() * 60 + lrc.groupValues[2].toLong()) * 1000 + lrc.groupValues[3].padEnd(3, '0').take(3).toLongOrNull().orZero()
-                LyricLine(start, start + 5000, lrc.groupValues[4].trim())
+                LyricLine(start, start + 5000, lrc.groupValues[4].trim()) to false
             }
-        }.filter { it.text.isNotBlank() }.sortedBy { it.startMs }.toList()
+        }.filter { it.first.text.isNotBlank() }.sortedBy { it.first.startMs }.toList()
+        val lyricRows = rows.map { it.first }
         val translatedRows = parseTranslationRows(translation)
-        val withTranslation = if (translatedRows.isEmpty()) rows else rows.map { line ->
+        val withTranslation = if (translatedRows.isEmpty()) lyricRows else lyricRows.map { line ->
             val closest = translatedRows.minByOrNull { kotlin.math.abs(it.first - line.startMs) }
             val translationText = closest?.takeIf { kotlin.math.abs(it.first - line.startMs) <= 500L }?.second.orEmpty()
             line.copy(translation = translationText)
         }
         return withTranslation.mapIndexed { index, line ->
-            line.copy(endMs = withTranslation.getOrNull(index + 1)?.startMs?.coerceAtLeast(line.startMs + 500) ?: line.endMs)
+            if (rows[index].second) line else {
+                line.copy(endMs = withTranslation.getOrNull(index + 1)?.startMs?.coerceAtLeast(line.startMs + 500) ?: line.endMs)
+            }
         }
     }
 

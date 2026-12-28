@@ -80,6 +80,7 @@ data class LyricLine(
     val words: List<LyricWord> = emptyList(),
     val translation: String = "",
     val romanization: String = "",
+    val isDuet: Boolean = false,
 )
 data class Stream(
     val url: String,

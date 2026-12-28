@@ -76,10 +76,15 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.isActive
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.absoluteValue
+import kotlin.math.roundToLong
+import kotlin.math.sin
 import kotlin.math.sqrt
 
 private val lyricGlowSideInset = 20.dp
-private const val LYRIC_EFFECT_TAIL_MS = 500L
+private const val MIN_GLYPH_GLOW_DURATION_MS = 1_000L
+private const val GLYPH_FLOAT_DURATION_MULTIPLIER = 1.4
+private const val GLYPH_STAGGER_DIVISOR = 2.5
+private val speakerPrefix = Regex("^\\s*([^\\s:：]{1,16})\\s*[:：]")
 
 /** Interpolate only the small gap between authoritative 50 ms playback samples. */
 @Composable
@@ -136,7 +141,11 @@ internal fun LyricViewport(
         return
     }
     val absoluteTime = lyricClock(state, animate = true)
-    val active = state.lyrics.indexOfLast { it.startMs <= absoluteTime }
+    val latestStartedIndex = state.lyrics.indexOfLast { it.startMs <= absoluteTime }
+    val lyricDisplayEndMs = remember(state.lyrics) { lyricLinesDisplayEndMs(state.lyrics) }
+    val highlightedLineIndices = highlightedLyricLineIndices(state.lyrics, absoluteTime, lyricDisplayEndMs)
+    val duetLineIndices = remember(state.lyrics) { rightAlignedDuetLineIndices(state.lyrics) }
+    val active = highlightedLineIndices.minOrNull() ?: latestStartedIndex
     val list = rememberLazyListState(initialFirstVisibleItemIndex = active.coerceAtLeast(0))
     val dragged by list.interactionSource.collectIsDraggedAsState()
     var follow by remember(state.current?.id) { mutableStateOf(true) }
@@ -233,9 +242,8 @@ internal fun LyricViewport(
         ) {
             itemsIndexed(state.lyrics, key = { index, line -> "${line.startMs}-$index" }) { index, line ->
                 val distance = (index - active).absoluteValue
-                val selected = index == active
-                val effectEndMs = remember(line) { lyricEffectEndMs(line) }
-                val highlighted = selected || absoluteTime in line.startMs until effectEndMs
+                val highlighted = index in highlightedLineIndices
+                val duetLine = index in duetLineIndices
                 val allowed = state.trialDurationMs == null ||
                     line.startMs in state.trialStartMs..(state.trialStartMs + state.trialDurationMs)
                 val opacityTarget = if (highlighted) 1f else when {
@@ -262,35 +270,88 @@ internal fun LyricViewport(
                     if (highlighted) 1f else (1f - topBlurProgress * 0.55f).coerceIn(0.35f, 1f),
                     tween(320), label = "lyric-top-opacity-$index",
                 )
-                Column(Modifier.fillMaxWidth().graphicsLayer {
-                    alpha = opacity * upwardAlpha
-                    scaleX = lineScale
-                    scaleY = lineScale
-                    transformOrigin = TransformOrigin(0f, 0.5f)
-                }.then(Modifier.blur(lineBlur.dp)).clickable(enabled = allowed) {
-                    follow = true
-                    onSeek(line.startMs)
-                }.padding(vertical = 3.dp)) {
-                    WordHighlightText(line, absoluteTime, highlighted, lyricFontSizeSp)
+                Column(
+                    modifier = Modifier.fillMaxWidth().graphicsLayer {
+                        alpha = opacity * upwardAlpha
+                        scaleX = lineScale
+                        scaleY = lineScale
+                        transformOrigin = TransformOrigin(if (duetLine) 1f else 0f, 0.5f)
+                    }.then(Modifier.blur(lineBlur.dp)).clickable(enabled = allowed) {
+                        follow = true
+                        onSeek(line.startMs)
+                    }.padding(
+                        start = if (duetLine) maxWidth * 0.15f else 0.dp,
+                        end = if (duetLine) 0.dp else maxWidth * 0.15f,
+                        top = 3.dp,
+                        bottom = 3.dp,
+                    ),
+                    horizontalAlignment = if (duetLine) Alignment.End else Alignment.Start,
+                ) {
+                    WordHighlightText(line, absoluteTime, highlighted, lyricFontSizeSp, duetLine)
                     if (line.translation.isNotBlank()) Text(line.translation, color = Color.White.copy(alpha = 0.55f),
                         fontSize = (lyricFontSizeSp * 15f / 31f).sp,
                         lineHeight = (lyricFontSizeSp * 23f / 31f).sp,
                         fontWeight = FontWeight.Medium,
-                        modifier = Modifier.padding(start = lyricGlowSideInset, top = 9.dp, end = lyricGlowSideInset))
+                        textAlign = if (duetLine) TextAlign.End else TextAlign.Start,
+                        modifier = Modifier.fillMaxWidth().padding(start = lyricGlowSideInset, top = 9.dp, end = lyricGlowSideInset))
                     if (line.romanization.isNotBlank()) Text(line.romanization, color = Color.White.copy(alpha = 0.43f),
                         fontSize = (lyricFontSizeSp * 13f / 31f).sp,
                         lineHeight = (lyricFontSizeSp * 20f / 31f).sp,
                         fontWeight = FontWeight.Normal,
-                        modifier = Modifier.padding(start = lyricGlowSideInset, top = 5.dp, end = lyricGlowSideInset))
+                        textAlign = if (duetLine) TextAlign.End else TextAlign.Start,
+                        modifier = Modifier.fillMaxWidth().padding(start = lyricGlowSideInset, top = 5.dp, end = lyricGlowSideInset))
                 }
             }
         }
     }
 }
 
+internal fun lyricLinesDisplayEndMs(lines: List<LyricLine>): Long =
+    lines.maxOfOrNull { maxOf(lyricLinePlaybackEndMs(it), lyricEffectEndMs(it)) } ?: Long.MIN_VALUE
+
+internal fun highlightedLyricLineIndices(lines: List<LyricLine>, timeMs: Long): Set<Int> =
+    highlightedLyricLineIndices(lines, timeMs, lyricLinesDisplayEndMs(lines))
+
+internal fun highlightedLyricLineIndices(lines: List<LyricLine>, timeMs: Long, displayEndMs: Long): Set<Int> {
+    val latestStartedTime = lines.asSequence()
+        .filter { it.startMs <= timeMs }
+        .maxOfOrNull { it.startMs }
+        ?: return emptySet()
+    if (timeMs >= displayEndMs) return emptySet()
+
+    return lines.indices.filterTo(linkedSetOf()) { index ->
+        val line = lines[index]
+        line.startMs <= timeMs && lyricLinePlaybackEndMs(line) > latestStartedTime
+    }
+}
+
+internal fun rightAlignedDuetLineIndices(lines: List<LyricLine>): Set<Int> {
+    var currentSpeakerIsDuet = false
+    val speakerSides = mutableMapOf<String, Boolean>()
+    return lines.indices.filterTo(linkedSetOf()) { index ->
+        val line = lines[index]
+        val speaker = speakerPrefix.find(line.text)?.groupValues?.get(1)
+        if (speaker != null) {
+            val key = speaker.lowercase()
+            currentSpeakerIsDuet = when {
+                key.startsWith("女") || key == "female" -> true
+                key.startsWith("男") || key == "male" -> false
+                else -> speakerSides.getOrPut(key) { speakerSides.isNotEmpty() }
+            }
+        }
+        if (line.isDuet) currentSpeakerIsDuet = true
+        line.isDuet || currentSpeakerIsDuet
+    }
+}
+
+internal fun lyricLinePlaybackEndMs(line: LyricLine): Long =
+    maxOf(line.endMs, line.words.maxOfOrNull { it.endMs } ?: line.startMs)
+
 internal fun lyricEffectEndMs(line: LyricLine): Long = lyricWordRanges(line).filter { it.timing.hasEmphasis() }.maxOfOrNull { range ->
     val count = line.text.codePointCount(range.from, range.until).coerceAtLeast(1)
-    range.timing.endMs + glyphStaggerMs(range.timing, count - 1, count) + LYRIC_EFFECT_TAIL_MS
+    val lastGlyph = count - 1
+    glyphAnimationStartMs(range.timing, lastGlyph, count) +
+        glyphFloatDurationMs(range.timing)
 } ?: line.startMs
 
 internal fun lyricWordRanges(line: LyricLine): List<WordRange> {
@@ -369,7 +430,7 @@ private data class PositionedGlyph(
  * The renderer stays native to this Compose screen and uses the existing word timings.
  */
 @Composable
-private fun WordHighlightText(line: LyricLine, timeMs: Long, active: Boolean, fontSizeSp: Float) {
+private fun WordHighlightText(line: LyricLine, timeMs: Long, active: Boolean, fontSizeSp: Float, duetLine: Boolean) {
     var layout by remember(line) { mutableStateOf<TextLayoutResult?>(null) }
     val density = LocalDensity.current
     val ranges = remember(line) { lyricWordRanges(line) }
@@ -383,7 +444,7 @@ private fun WordHighlightText(line: LyricLine, timeMs: Long, active: Boolean, fo
         lineHeight = (fontSizeSp * 41f / 31f).sp,
         fontWeight = FontWeight.Bold,
         letterSpacing = (-0.45f * fontSizeSp / 31f).sp,
-        textAlign = TextAlign.Start,
+        textAlign = if (duetLine) TextAlign.End else TextAlign.Start,
     )
     val glowStyle = remember(style, density) {
         style.copy(shadow = Shadow(
@@ -521,33 +582,40 @@ internal data class GlyphAnimation(
 )
 
 private fun glyphStaggerMs(word: LyricWord, index: Int, count: Int): Long =
-    ((word.endMs - word.startMs).toDouble() * index / (2.5 * count)).toLong()
+    (glyphGlowDurationMs(word) / GLYPH_STAGGER_DIVISOR / count.coerceAtLeast(1) * index).roundToLong()
+
+private fun glyphAnimationStartMs(word: LyricWord, index: Int, count: Int): Long =
+    word.startMs + glyphStaggerMs(word, index, count)
+
+private fun glyphGlowDurationMs(word: LyricWord): Long =
+    (word.endMs - word.startMs).coerceAtLeast(MIN_GLYPH_GLOW_DURATION_MS)
+
+private fun glyphFloatDurationMs(word: LyricWord): Long =
+    (glyphGlowDurationMs(word) * GLYPH_FLOAT_DURATION_MULTIPLIER).roundToLong()
 
 internal fun glyphAnimation(glyph: GlyphRange, timeMs: Long): GlyphAnimation {
     val word = glyph.word.timing
     if (!word.hasEmphasis()) return GlyphAnimation(0f, 0f, 1f)
 
-    val durationMs = word.endMs - word.startMs
-    val elapsedMs = timeMs - word.startMs - glyphStaggerMs(word, glyph.index, glyph.count)
-    val animationDurationMs = durationMs + LYRIC_EFFECT_TAIL_MS
-    if (elapsedMs <= 0L || elapsedMs >= animationDurationMs) return GlyphAnimation(0f, 0f, 1f)
+    val wordDurationMs = word.endMs - word.startMs
+    val elapsedMs = timeMs - glyphAnimationStartMs(word, glyph.index, glyph.count)
+    val glowDurationMs = glyphGlowDurationMs(word)
+    val floatDurationMs = glyphFloatDurationMs(word).toFloat()
+    if (elapsedMs <= 0L || elapsedMs >= floatDurationMs) return GlyphAnimation(0f, 0f, 1f)
 
-    val local = elapsedMs.toFloat() / animationDurationMs
-    val lift = if (local < 0.4f) {
-        smoothLyricStep(local / 0.4f)
+    val floatProgress = (elapsedMs / floatDurationMs).toFloat().coerceIn(0f, 1f)
+    val lift = sin(floatProgress * Math.PI).toFloat()
+    val glowProgress = (elapsedMs / glowDurationMs.toFloat()).coerceIn(0f, 1f)
+    val glowAlpha = if (glowProgress < 0.5f) {
+        smoothLyricStep(glowProgress / 0.5f)
     } else {
-        1f - smoothLyricStep((local - 0.4f) / 0.6f)
+        1f - smoothLyricStep((glowProgress - 0.5f) / 0.5f)
     }
-    val attackMs = (durationMs * 0.32f).coerceIn(280f, 650f)
-    val releaseMs = (animationDurationMs * 0.55f).coerceAtLeast(LYRIC_EFFECT_TAIL_MS.toFloat())
-    val releaseStartMs = animationDurationMs - releaseMs
-    val glowAlpha = smoothLyricStep(elapsedMs / attackMs) *
-        (1f - smoothLyricStep((elapsedMs - releaseStartMs) / releaseMs))
-    var amount = durationMs / 2_000f
+    var amount = wordDurationMs / 2_000f
     amount = if (amount > 1f) sqrt(amount.toDouble()).toFloat() else amount * amount * amount
     amount = (amount * 0.6f).coerceAtMost(1.2f)
     return GlyphAnimation(
-        glowAlpha = glowAlpha,
+        glowAlpha = if (elapsedMs < glowDurationMs) glowAlpha else 0f,
         lift = lift,
         scale = 1f + lift * 0.1f * amount,
     )
