@@ -355,8 +355,8 @@ class PlaybackService : Service() {
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        val state = controller.state.value
-        if (!state.playing && !state.playWhenReady && !state.buffering) controller.stop()
+        // Removing the UI task does not mean the user stopped this media session.
+        // Keep paused track and queue state so the home mini-player can resume them.
         super.onTaskRemoved(rootIntent)
     }
 

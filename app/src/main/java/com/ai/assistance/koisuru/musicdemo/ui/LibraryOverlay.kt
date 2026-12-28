@@ -234,7 +234,8 @@ private fun SongActions(
             hint = if (state.current?.id == track.id) "正在播放" else "",
             enabled = state.current?.id != track.id, onClick = onNext)
         PanelDivider()
-        ActionRow(Icons.Rounded.Album, "专辑", track.album, forward = true) {
+        ActionRow(Icons.Rounded.Album, "专辑", track.album,
+            forward = track.hasAlbumReference(state.platform), enabled = track.hasAlbumReference(state.platform)) {
             onDetails(track.albumFor(state.platform))
         }
         ActionRow(Icons.Rounded.PersonOutline, "歌手", track.artists.ifBlank { "暂无歌手信息" },

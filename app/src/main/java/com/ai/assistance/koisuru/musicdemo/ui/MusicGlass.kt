@@ -46,7 +46,7 @@ import com.kyant.backdrop.highlight.Highlight
 import com.kyant.backdrop.shadow.Shadow
 import kotlin.math.roundToInt
 
-private val LocalMusicBackdrop = staticCompositionLocalOf<Backdrop?> { null }
+internal val LocalMusicBackdrop = staticCompositionLocalOf<Backdrop?> { null }
 internal val MusicPillShape = RoundedCornerShape(50.dp)
 
 @Composable

@@ -1,8 +1,15 @@
 package com.ai.assistance.koisuru.musicdemo.data
 
+import android.app.ActivityManager
 import android.content.Context
+import android.hardware.Sensor
+import android.hardware.SensorManager
 import android.net.Uri
+import android.os.BatteryManager
+import android.os.Build
+import android.os.StatFs
 import android.os.SystemClock
+import android.provider.Settings
 import android.text.Html
 import android.util.Base64
 import com.ai.assistance.koisuru.musicdemo.*
@@ -36,23 +43,28 @@ import java.util.zip.Inflater
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
-data class KugouQrSession(val key: String, val url: String, val imageData: String? = null)
+data class KugouQrSession(val key: String, val url: String, val imageData: String? = null,
+    val conceptPlayback: Boolean = false, val accountId: Long = 0)
 data class KugouQrPoll(val state: String, val message: String = "", val credential: String? = null)
 data class KugouLoginAccount(val userId: String, val nickname: String, val avatarUrl: String)
 data class KugouLoginResult(val credential: String? = null, val accounts: List<KugouLoginAccount> = emptyList())
 
-private data class KugouSession(val userId: Long, val token: String, val mid: String, val dfid: String, val revision: Long)
+private data class KugouSession(val userId: Long, val token: String, val mid: String, val dfid: String, val revision: Long,
+    val concept: Boolean = false)
 private data class KugouPlaylistRef(val playlist: Playlist, val raw: JSONObject, val listId: Long?,
     val globalId: String, val inLibrary: Boolean, val type: Int, val totalVersion: Long)
+private data class KugouQualityResource(val hash: String, val albumId: String, val albumAudioId: String)
 
 /** Native adapter for KuGouMusicApi's standard-app protocol and response contracts. */
 class KugouRepository(context: Context) : MusicRepository {
-    private val store = PlatformCredentialStore(context, "kugou_music_credentials_v1", "koisuru_music_kugou_v1", "koisuru-music:kugou:v1")
-    private val device = context.getSharedPreferences("kugou_music_device_v1", Context.MODE_PRIVATE)
+    private val appContext = context.applicationContext
+    private val store = PlatformCredentialStore(appContext, "kugou_music_credentials_v1", "koisuru_music_kugou_v1", "koisuru-music:kugou:v1")
+    private val device = appContext.getSharedPreferences("kugou_music_device_v1", Context.MODE_PRIVATE)
     private val mid = device.getString("mid", null) ?: BigInteger(KugouProtocol.md5(KugouProtocol.randomString(32)), 16).toString().also {
         device.edit().putString("mid", it).apply()
     }
-    private val dfid = device.getString("dfid", null) ?: KugouProtocol.randomString(24).also {
+    @Volatile
+    private var dfid = device.getString("dfid", null) ?: KugouProtocol.randomString(24).also {
         device.edit().putString("dfid", it).apply()
     }
     private val revision = AtomicLong()
@@ -61,10 +73,11 @@ class KugouRepository(context: Context) : MusicRepository {
     private val tracks = ConcurrentHashMap<Long, JSONObject>()
     private val playlistsById = ConcurrentHashMap<Long, KugouPlaylistRef>()
     private val playlistFileIds = ConcurrentHashMap<Pair<Long, Long>, Long>()
-    private val qualityOptions = ConcurrentHashMap<Long, List<Quality>>()
+    private val qualityResources = ConcurrentHashMap<Long, Map<Quality, KugouQualityResource>>()
     private val libraryLock = Mutex()
     private val editLock = Mutex()
     private val tokenRefreshLock = Mutex()
+    private val deviceRegistrationLock = Mutex()
     private var libraryCache = emptyList<Playlist>()
     private var libraryLoadedAt = 0L
     private var libraryRevision = -1L
@@ -75,6 +88,20 @@ class KugouRepository(context: Context) : MusicRepository {
 
     override val hasSession: Boolean get() = store.hasCredential
     override val searchPageSize: Int get() = 30
+
+    @Synchronized
+    fun saveConceptPlaybackCredential(value: String) {
+        val current = session(requireLogin = true)
+        val authorized = JSONObject(value)
+        require(number(authorized, "userid", "user_id") == current.userId) { "请使用当前酷狗账号完成概念版授权" }
+        require(first(authorized, "token").isNotBlank()) { "酷狗概念版没有返回播放授权，请重新扫码" }
+        val saved = JSONObject(requireNotNull(store.read()))
+        saved.put("concept_playback", JSONObject().put("userid", current.userId)
+            .put("token", first(authorized, "token"))
+            .put("mid", first(authorized, "mid").ifBlank { current.mid })
+            .put("dfid", first(authorized, "dfid").ifBlank { current.dfid }))
+        store.save(saved.toString())
+    }
 
     @Synchronized
     override fun saveCredential(value: String) {
@@ -90,6 +117,10 @@ class KugouRepository(context: Context) : MusicRepository {
         saved.put("userid", first(saved, "userid", "user_id"))
         if (first(saved, "mid").isBlank()) saved.put("mid", mid)
         if (first(saved, "dfid").isBlank()) saved.put("dfid", dfid)
+        val previous = runCatching { store.read()?.let(::JSONObject) }.getOrNull()
+        if (first(previous, "userid") == first(saved, "userid")) {
+            previous?.optJSONObject("concept_playback")?.let { saved.put("concept_playback", it) }
+        }
         store.save(saved.toString())
         revision.incrementAndGet()
         clearCaches()
@@ -106,45 +137,58 @@ class KugouRepository(context: Context) : MusicRepository {
         tracks.clear()
         playlistsById.clear()
         playlistFileIds.clear()
-        qualityOptions.clear()
+        qualityResources.clear()
         libraryLoadedAt = 0
         recommendationLoadedAt = 0
     }
 
-    suspend fun beginQrLogin(): KugouQrSession {
+    suspend fun beginQrLogin(conceptPlayback: Boolean = false): KugouQrSession {
+        registerDeviceIfNeeded()
+        val current = session(requireLogin = conceptPlayback).copy(concept = conceptPlayback)
+        val appId = if (conceptPlayback) KugouProtocol.CONCEPT_APP_ID else KugouProtocol.APP_ID
         val root = requestJson("https://login-user.kugou.com/v2/qrcode", params = mapOf(
-            "appid" to "1014", "type" to "1", "plat" to "4", "srcappid" to "2919",
-            "qrcode_txt" to "https://h5.kugou.com/apps/loginQRCode/html/index.html?appid=1005&"),
-            web = true, includeSession = false)
+            "appid" to "1001", "type" to "1", "plat" to "4", "srcappid" to "2919",
+            "qrcode_txt" to "https://h5.kugou.com/apps/loginQRCode/html/index.html?appid=$appId&"),
+            web = true, includeSession = false, session = current)
         val data = root.optJSONObject("data") ?: root
         val key = first(data, "qrcode", "key", "qrcode_key")
         if (key.isBlank()) throw MusicApiException("酷狗没有返回二维码，请刷新重试")
         return KugouQrSession(key, "https://h5.kugou.com/apps/loginQRCode/html/index.html?qrcode=${Uri.encode(key)}",
-            first(data, "qrcode_img", "base64", "qrcode_base64").takeIf(String::isNotBlank))
+            first(data, "qrcode_img", "base64", "qrcode_base64").takeIf(String::isNotBlank), conceptPlayback, current.userId)
     }
 
     suspend fun pollQrLogin(session: KugouQrSession): KugouQrPoll {
+        val current = this.session(requireLogin = session.conceptPlayback).copy(concept = session.conceptPlayback)
+        if (session.conceptPlayback && current.userId != session.accountId) throw CancellationException("酷狗账号已切换")
         val root = requestJson("https://login-user.kugou.com/v2/get_userinfo_qrcode", params = mapOf(
-            "plat" to "4", "appid" to "1005", "srcappid" to "2919", "qrcode" to session.key),
-            web = true, includeSession = false)
+            "plat" to "4", "appid" to if (session.conceptPlayback) KugouProtocol.CONCEPT_APP_ID else KugouProtocol.APP_ID,
+            "srcappid" to "2919", "qrcode" to session.key),
+            web = true, includeSession = false, session = current)
         val data = root.optJSONObject("data") ?: root
         return when (data.optInt("status", -1)) {
             0 -> KugouQrPoll("expired", "二维码已过期，请刷新")
-            1 -> KugouQrPoll("waiting", "请使用酷狗音乐扫码")
+            1 -> KugouQrPoll("waiting", if (session.conceptPlayback) "请使用当前账号的酷狗概念版扫码" else "请使用酷狗音乐扫码")
             2 -> KugouQrPoll("scanned", "已扫码，请在酷狗音乐中确认")
-            4 -> KugouQrPoll("done", "登录成功", loginCredential(data))
+            4 -> {
+                if (session.conceptPlayback && number(data, "userid", "user_id") != session.accountId) {
+                    throw MusicApiException("扫码账号与当前酷狗账号不同，请切换到同一账号后重新授权")
+                }
+                KugouQrPoll("done", if (session.conceptPlayback) "会员播放授权成功" else "登录成功", loginCredential(data))
+            }
             else -> KugouQrPoll("waiting", "等待酷狗确认登录")
         }
     }
 
     suspend fun sendPhoneCode(phone: String) {
         require(phone.matches(Regex("1\\d{10}"))) { "请输入正确的手机号" }
+        registerDeviceIfNeeded()
         requestJson("https://login.user.kugou.com/v7/send_mobile_code",
             body = JSONObject().put("businessid", 5).put("mobile", phone).put("plat", 3), includeSession = false)
     }
 
     suspend fun loginWithPhone(phone: String, code: String, userId: String? = null): KugouLoginResult {
         require(phone.matches(Regex("1\\d{10}")) && code.isNotBlank()) { "请输入手机号和验证码" }
+        registerDeviceIfNeeded()
         val now = System.currentTimeMillis()
         val key = KugouProtocol.randomString(16).lowercase()
         val body = JSONObject().put("plat", 1).put("support_multi", 1).put("t1", 0).put("t2", 0)
@@ -170,6 +214,7 @@ class KugouRepository(context: Context) : MusicRepository {
 
     suspend fun loginWithPassword(username: String, password: String): String {
         require(username.isNotBlank() && password.isNotBlank()) { "请输入账号和密码" }
+        registerDeviceIfNeeded()
         val now = System.currentTimeMillis()
         val key = KugouProtocol.randomString(16).lowercase()
         val body = JSONObject().put("plat", 1).put("support_multi", 1).put("clienttime_ms", now)
@@ -197,6 +242,107 @@ class KugouRepository(context: Context) : MusicRepository {
         }
         return JSONObject(data.toString()).put("userid", first(data, "userid", "user_id"))
             .put("mid", mid).put("dfid", dfid).toString()
+    }
+
+    private suspend fun registerDeviceIfNeeded() = deviceRegistrationLock.withLock {
+        if (device.getBoolean("dfid_registered", false) && dfid.isNotBlank()) return@withLock
+
+        val session = session()
+        val aes = KugouProtocol.randomString(6).lowercase()
+        val digest = KugouProtocol.md5(aes)
+        val aesKey = digest.take(16)
+        val aesIv = digest.takeLast(16)
+        val encryptedDeviceInfo = Base64.encodeToString(
+            KugouProtocol.aes(deviceRegistrationPayload().toString().toByteArray(Charsets.UTF_8), aesKey, aesIv),
+            Base64.NO_WRAP,
+        )
+        val params = linkedMapOf(
+            "dfid" to "-",
+            "mid" to session.mid,
+            "uuid" to "-",
+            "appid" to KugouProtocol.APP_ID,
+            "clientver" to KugouProtocol.CLIENT_VERSION,
+            "clienttime" to (System.currentTimeMillis() / 1000).toString(),
+            "part" to "1",
+            "platid" to "1",
+            "p" to KugouProtocol.rsa(JSONObject()
+                .put("aes", aes)
+                .put("uid", session.userId)
+                .put("token", session.token), padded = true),
+        )
+        if (session.token.isNotBlank()) {
+            params["token"] = session.token
+            params["userid"] = session.userId.toString()
+        }
+        params["signature"] = KugouProtocol.signature(params, encryptedDeviceInfo)
+        val url = "https://userservice.kugou.com/risk/v3/r_register_dev".toHttpUrlOrNull()!!
+            .newBuilder().apply { params.forEach { (key, value) -> setQueryParameter(key, value) } }.build()
+        val request = requestBuilder(url.toString(), params)
+            .post(encryptedDeviceInfo.toRequestBody("application/x-www-form-urlencoded; charset=utf-8".toMediaType()))
+            .build()
+        val raw = execute(request, session)
+        val plain = if (raw.toString(Charsets.UTF_8).trimStart().startsWith("{")) {
+            raw
+        } else {
+            KugouProtocol.aes(raw, aesKey, aesIv, decrypt = true)
+        }
+        val response = parseResponse(plain).also(::validate)
+        val registeredDfid = first(response.optJSONObject("data"), "dfid")
+        if (registeredDfid.isBlank()) throw MusicApiException("酷狗没有返回已注册设备标识，请在酷狗官方应用完成验证后重试")
+        dfid = registeredDfid
+        check(device.edit().putString("dfid", registeredDfid).putBoolean("dfid_registered", true).commit()) {
+            "酷狗设备注册信息无法保存，请重试"
+        }
+    }
+
+    private fun deviceRegistrationPayload(): JSONObject {
+        val memoryInfo = ActivityManager.MemoryInfo()
+        (appContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager)?.getMemoryInfo(memoryInfo)
+        val internalStorage = StatFs(appContext.filesDir.absolutePath)
+        val externalStorage = appContext.getExternalFilesDir(null)?.let { StatFs(it.absolutePath) } ?: internalStorage
+        val batteryManager = appContext.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+        val batteryLevel = batteryManager?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+            ?.takeIf { it >= 0 } ?: 100
+        val batteryStatus = when {
+            batteryManager?.isCharging == true -> BatteryManager.BATTERY_STATUS_CHARGING
+            batteryManager != null -> BatteryManager.BATTERY_STATUS_DISCHARGING
+            else -> BatteryManager.BATTERY_STATUS_UNKNOWN
+        }
+        val sensors = appContext.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+        val deviceId = Settings.Secure.getString(appContext.contentResolver, Settings.Secure.ANDROID_ID).orEmpty()
+
+        return JSONObject()
+            .put("availableRamSize", memoryInfo.availMem)
+            .put("availableRomSize", internalStorage.availableBytes)
+            .put("availableSDSize", externalStorage.availableBytes)
+            .put("basebandVer", "")
+            .put("batteryLevel", batteryLevel)
+            .put("batteryStatus", batteryStatus)
+            .put("brand", Build.BRAND)
+            .put("buildSerial", "unknown")
+            .put("device", Build.DEVICE)
+            .put("imei", "")
+            .put("imsi", "")
+            .put("manufacturer", Build.MANUFACTURER)
+            .put("uuid", deviceId.ifBlank { mid })
+            .put("accelerometer", sensors?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) != null)
+            .put("accelerometerValue", "")
+            .put("gravity", sensors?.getDefaultSensor(Sensor.TYPE_GRAVITY) != null)
+            .put("gravityValue", "")
+            .put("gyroscope", sensors?.getDefaultSensor(Sensor.TYPE_GYROSCOPE) != null)
+            .put("gyroscopeValue", "")
+            .put("light", sensors?.getDefaultSensor(Sensor.TYPE_LIGHT) != null)
+            .put("lightValue", "")
+            .put("magnetic", sensors?.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD) != null)
+            .put("magneticValue", "")
+            .put("orientation", sensors?.getDefaultSensor(Sensor.TYPE_ORIENTATION) != null)
+            .put("orientationValue", "")
+            .put("pressure", sensors?.getDefaultSensor(Sensor.TYPE_PRESSURE) != null)
+            .put("pressureValue", "")
+            .put("step_counter", sensors?.getDefaultSensor(Sensor.TYPE_STEP_COUNTER) != null)
+            .put("step_counterValue", "")
+            .put("temperature", sensors?.getDefaultSensor(Sensor.TYPE_AMBIENT_TEMPERATURE) != null)
+            .put("temperatureValue", "")
     }
 
     override suspend fun account(): Account {
@@ -233,17 +379,20 @@ class KugouRepository(context: Context) : MusicRepository {
             .put("t3", "MCwwLDAsMCwwLDAsMCwwLDA=")
             .put("pk", KugouProtocol.rsa(JSONObject().put("clienttime_ms", now).put("key", key)))
             .put("params", KugouProtocol.loginParameters(JSONObject(), key)).put("userid", session.userId.toString()).put("clienttime_ms", now)
-        val root = requestJson("https://login.user.kugou.com/v5/login_by_token", body = body, session = session)
+        val root = requestJson("$API/v5/login_by_token", body = body, router = "login.user.kugou.com", session = session)
         val credential = JSONObject(decodeLogin(root, key))
         if (first(credential, "userid").toLongOrNull() != session.userId) throw MusicApiException("酷狗刷新会话返回了不同账号，请重新登录", 401)
         synchronized(this) {
             verifySession(session)
             credential.put("mid", session.mid).put("dfid", session.dfid)
+            JSONObject(requireNotNull(store.read())).optJSONObject("concept_playback")?.let {
+                credential.put("concept_playback", it)
+            }
             store.save(credential.toString())
             revision.incrementAndGet()
             libraryLoadedAt = 0
             recommendationLoadedAt = 0
-            qualityOptions.clear()
+            qualityResources.clear()
         }
     }
 
@@ -290,7 +439,7 @@ class KugouRepository(context: Context) : MusicRepository {
         var loadedRows = 0
         var page = 1
         while (true) {
-            val root = requestJson("$API/v7/get_all_list", params = mapOf("plat" to "1"),
+            val root = requestJson("$API/v8/get_all_list", params = mapOf("plat" to "1"),
                 body = JSONObject().put("userid", session.userId.toString()).put("token", session.token)
                     .put("total_ver", 0).put("type", 2).put("page", page).put("pagesize", 100),
                 router = "cloudlist.service.kugou.com", session = session)
@@ -508,7 +657,8 @@ class KugouRepository(context: Context) : MusicRepository {
             objects(root, "songs", "song_list", "songlist", "info", "lists", "list", "data").forEach { raw ->
                 parseTrack(raw)?.let { track ->
                     val count = number(raw, "pc", "listen_count", "play_count", "playcount", "count").toInt().takeIf { it > 0 }
-                    result.putIfAbsent(track.id, ListeningRecord(track, if (ranking) count else null))
+                    result.remove(track.id)
+                    result[track.id] = ListeningRecord(track, if (ranking) count else null)
                 }
             }
             val data = root.optJSONObject("data") ?: root
@@ -517,7 +667,26 @@ class KugouRepository(context: Context) : MusicRepository {
             cursor = if (!ranking && (hasMore || !data.has("has_more")) && next.isNotBlank()) next else ""
             if (cursor.isNotBlank() && !seen.add(cursor)) throw MusicApiException("酷狗播放历史分页未向后推进，请重新同步")
         } while (cursor.isNotBlank())
-        return result.values.toList()
+        return if (ranking) result.values.toList() else result.values.toList().asReversed()
+    }
+
+    override suspend fun reportPlayed(trackId: Long) {
+        val session = session(requireLogin = true)
+        val track = trackDocument(trackId)
+        val mixSongId = number(track, "album_audio_id", "mixsongid", "MixSongID", "audio_id")
+        if (mixSongId <= 0) return
+
+        val now = System.currentTimeMillis() / 1000
+        val historyItem = JSONObject()
+            .put("mxid", mixSongId)
+            .put("ot", now)
+            .put("pc", 1)
+            .put("op", 1)
+        val body = JSONObject()
+            .put("userid", session.userId)
+            .put("token", session.token)
+            .put("songs", JSONArray().put(historyItem))
+        requestJson("$API/playhistory/v1/upload_songs", params = mapOf("plat" to "3"), body = body, session = session)
     }
 
     override suspend fun suggestions(query: String): SearchSuggestions = coroutineScope {
@@ -559,12 +728,12 @@ class KugouRepository(context: Context) : MusicRepository {
     }
 
     override suspend fun artistDetails(artist: MusicArtist): CatalogDetails {
-        val root = requestJson("$API/kmr/v3/author", body = JSONObject().put("author_id", artist.sourceId),
-            router = "openapi.kugou.com", headers = mapOf("kg-tid" to "36"))
-        val data = objects(root, "data", "info", "list", "author").firstOrNull() ?: root.optJSONObject("data") ?: root
-        val profile = data.optJSONObject("author") ?: data.optJSONObject("info") ?: data
+        val authorId = validKugouId(artist.sourceId)
+            ?: throw MusicApiException("酷狗歌手编号无效，请重新打开歌手信息")
+        val resolvedArtist = artist.copy(sourceId = authorId)
+        val profile = loadArtistProfile(resolvedArtist)
         val all = pagedTracks { page -> requestJson("$API/openapi/kmr/v2/audio_group/author", params = mapOf(
-            "author_id" to artist.sourceId, "area_code" to "all", "sort" to "1", "page" to page.toString(),
+            "author_id" to authorId, "area_code" to "all", "sort" to "1", "page" to page.toString(),
             "pagesize" to "100", "replace_api_version" to "1", "mvdata_need" to "1", "show_audio_honor" to "1",
             "show_audio_tag" to "1", "replace_need" to "1"), headers = mapOf("kg-tid" to "36")) }
 
@@ -573,7 +742,7 @@ class KugouRepository(context: Context) : MusicRepository {
             val albumRoot = requestJson(
                 "$API/kmr/v1/author/albums",
                 body = JSONObject()
-                    .put("author_id", artist.sourceId)
+                    .put("author_id", authorId)
                     .put("pagesize", 30)
                     .put("page", 1)
                     .put("sort", 1)
@@ -584,19 +753,9 @@ class KugouRepository(context: Context) : MusicRepository {
             )
             objects(albumRoot, "albums", "info", "lists", "list", "data").forEach { raw ->
                 val album = raw.optJSONObject("album_info") ?: raw
-                val id = first(album, "album_id", "albumid", "AlbumId", "id")
-                val name = first(album, "album_name", "albumname", "AlbumName", "name")
-                if (id.isBlank() || name.isBlank()) return@forEach
-                albums += MusicAlbum(
-                    id = id,
-                    name = name,
-                    artist = first(album, "author_name", "singername", "singer_name").ifBlank { artist.name },
-                    coverUrl = image(album, "sizable_cover", "imgurl", "img", "pic", "cover"),
-                    trackCount = number(album, "song_count", "songcount", "SongCount", "audio_count", "count", "total_count")
-                        .toInt().coerceAtLeast(0),
-                    platform = MusicPlatform.KUGOU,
-                    sourceId = id,
-                )
+                parseAlbum(album)?.let { parsed ->
+                    albums += parsed.copy(artist = artistNames(album).ifBlank { resolvedArtist.name })
+                }
             }
         } catch (e: CancellationException) {
             throw e
@@ -633,10 +792,10 @@ class KugouRepository(context: Context) : MusicRepository {
         }
 
         return CatalogDetails(
-            title = text(first(profile, "author_name", "singername", "name")).ifBlank { artist.name },
-            imageUrl = image(profile, "sizable_avatar", "avatar", "imgurl", "pic").ifBlank { artist.imageUrl },
+            title = artistNames(profile).ifBlank { resolvedArtist.name },
+            imageUrl = image(profile, "sizable_avatar", "avatar", "imgurl", "pic", "headurl", "image_url").ifBlank { resolvedArtist.imageUrl },
             tracks = all,
-            subtitle = "${artist.platform.displayName} · 歌手",
+            subtitle = "${resolvedArtist.platform.displayName} · 歌手",
             description = intro,
             albums = albums.distinctBy { it.id },
             infoRows = infoRows,
@@ -644,29 +803,104 @@ class KugouRepository(context: Context) : MusicRepository {
     }
 
     override suspend fun albumDetails(album: MusicAlbum): CatalogDetails {
+        val albumId = validKugouId(album.sourceId)
+            ?: throw MusicApiException("酷狗专辑编号无效，请从歌曲信息中重新打开专辑")
         val detail = requestJson("$API/kmr/v2/albums", body = JSONObject()
-            .put("data", JSONArray().put(JSONObject().put("album_id", album.sourceId))).put("is_buy", 0)
-            .put("fields", "album_id,album_name,publish_date,sizable_cover,intro,language,authors,author_name,trans_param"),
+            .put("data", JSONArray().put(JSONObject().put("album_id", albumId))).put("is_buy", 0)
+            .put("fields", "album_id,album_name,publish_date,sizable_cover,intro,language,is_publish,heat,type,quality,authors,exclusive,author_name,trans_param"),
             router = "openapi.kugou.com", headers = mapOf("kg-tid" to "255"))
-        val profile = objects(detail, "data", "info", "list").firstOrNull() ?: detail.optJSONObject("data") ?: detail
-        val tracks = pagedTracks { page -> requestJson("$API/v1/album_audio/lite", body = JSONObject()
-            .put("album_id", album.sourceId).put("is_buy", "").put("page", page).put("pagesize", 100),
+        val profile = profileObject(detail)
+        val tracks = pagedTracks(pageSize = 30) { page -> requestJson("$API/v1/album_audio/lite", body = JSONObject()
+            .put("album_id", albumId).put("is_buy", "").put("page", page).put("pagesize", 30),
             router = "openapi.kugou.com", headers = mapOf("kg-tid" to "255")) }
-        val albumArtist = text(first(profile, "author_name", "singername")).ifBlank { album.artist }
-        val publishDate = first(profile, "publish_date", "publishtime", "publish_time")
+        val albumArtist = artistNames(profile).ifBlank { album.artist }
+        val publishDate = first(profile, "publish_date", "publishDate", "publishtime", "publish_time")
         val infoRows = buildList {
             if (albumArtist.isNotBlank()) add("歌手" to albumArtist)
             if (tracks.isNotEmpty()) add("歌曲" to "${tracks.size} 首")
             if (publishDate.isNotBlank()) add("发行时间" to publishDate)
         }
-        return CatalogDetails(text(first(profile, "album_name", "albumname", "name")).ifBlank { album.name },
-            image(profile, "sizable_cover", "cover", "imgurl").ifBlank { album.coverUrl }, tracks,
+        return CatalogDetails(text(first(profile, "album_name", "AlbumName", "albumname", "name")).ifBlank { album.name },
+            image(profile, "sizable_cover", "album_sizable_cover", "cover", "imgurl", "img", "pic").ifBlank { album.coverUrl }, tracks,
             subtitle = albumArtist,
             description = text(first(profile, "intro", "description")),
             infoRows = infoRows)
     }
 
-    private suspend fun pagedTracks(load: suspend (Int) -> JSONObject): List<Track> {
+    private suspend fun loadArtistProfile(artist: MusicArtist): JSONObject {
+        val mobileProfile = try {
+            val root = requestJson("$API/mobiles/api/v3/singer/info", params = mapOf(
+                "singerid" to artist.sourceId,
+                "version" to "1",
+                "srcappid" to "2919",
+                "clienttime" to System.currentTimeMillis().toString(),
+                "with_listener_index" to "1",
+                "with_long_intro" to "1",
+                "with_res_tag" to "0",
+            ), web = true, includeSession = false)
+            profileObject(root)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            null
+        }
+        if (mobileProfile != null && mobileProfile.length() > 0) return mobileProfile
+
+        val legacy = try {
+            requestJson("$API/kmr/v3/author", body = JSONObject().put("author_id", artist.sourceId),
+                router = "openapi.kugou.com", headers = mapOf("kg-tid" to "36"))
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            null
+        }
+        return legacy?.let(::profileObject) ?: JSONObject()
+    }
+
+    private fun profileObject(root: JSONObject): JSONObject {
+        var profile = root.optJSONObject("data")
+            ?: root.optJSONArray("data")?.optJSONObject(0)
+            ?: root
+        repeat(4) {
+            val nested = listOf("info", "author", "singer", "singer_info", "singerinfo", "list")
+                .firstNotNullOfOrNull { key ->
+                    profile.optJSONObject(key) ?: profile.optJSONArray(key)?.optJSONObject(0)
+                } ?: return profile
+            profile = nested
+        }
+        return profile
+    }
+
+    private fun artistObjects(raw: JSONObject): List<JSONObject> {
+        val rows = mutableListOf<JSONObject>()
+        val objectKeys = listOf(
+            "authors", "Authors", "author_list", "authorList", "singers", "Singers", "singer_list", "singerList",
+            "artists", "Artists", "artist_list", "artistList", "SingerInfo", "singerinfo",
+        )
+        rows += objects(raw, *objectKeys.toTypedArray())
+        for (key in listOf("author", "singer", "artist", "author_info", "singer_info", "artist_info")) {
+            val nested = raw.optJSONObject(key) ?: continue
+            if (first(nested, "author_name", "AuthorName", "artist_name", "ArtistName", "singername", "SingerName", "name").isNotBlank()) {
+                rows += nested
+            } else {
+                rows += objects(nested, "authors", "author_list", "singers", "singer_list", "list", "items")
+            }
+        }
+        return rows.distinctBy(JSONObject::toString)
+    }
+
+    private fun artistNames(raw: JSONObject?): String {
+        if (raw == null) return ""
+        val names = artistObjects(raw).map { author ->
+            text(first(author, "author_name", "AuthorName", "artist_name", "ArtistName", "singername", "singer_name", "SingerName", "name"))
+        }.filter(String::isNotBlank).distinct()
+        return names.joinToString(" / ").ifBlank {
+            text(first(raw, "author_name", "AuthorName", "artist_name", "ArtistName", "singername", "singer_name", "SingerName",
+                "artists", "artist", "singer", "author"))
+        }
+    }
+
+    private suspend fun pagedTracks(pageSize: Int = 100, load: suspend (Int) -> JSONObject): List<Track> {
         val all = linkedMapOf<Long, Track>()
         var page = 1
         while (true) {
@@ -674,7 +908,7 @@ class KugouRepository(context: Context) : MusicRepository {
             val rows = objects(root, "audios", "songs", "info", "lists", "list", "data")
             val before = all.size
             rows.mapNotNull(::parseTrack).forEach { all[it.id] = it }
-            if (rows.size < 100) return all.values.toList()
+            if (rows.size < pageSize) return all.values.toList()
             if (all.size == before) throw MusicApiException("酷狗歌曲分页未向后推进，请重新加载")
             page++
         }
@@ -691,27 +925,80 @@ class KugouRepository(context: Context) : MusicRepository {
                 .put("filename", "${track.artists} - ${track.title}")).toString(),
             "isCdn" to "1", "publish_time" to "1", "show_authors" to "1"), clearDefaults = true, includeSession = false)
         val item = objects(root, "data", "info", "list").firstOrNull() ?: return track
-        val album = item.optJSONObject("album_info") ?: item.optJSONObject("albuminfo")
-        val cover = image(item, "sizable_cover", "album_sizable_cover", "imgurl", "cover")
-            .ifBlank { image(album, "sizable_cover", "cover", "imgurl") }
-        return track.copy(coverUrl = cover.ifBlank { track.coverUrl })
+        val enriched = JSONObject(raw.toString())
+        fillMissing(enriched, item)
+        val existingAlbum = enriched.optJSONObject("album_info") ?: enriched.optJSONObject("albuminfo")
+        val resolvedAlbum = item.optJSONObject("album_info") ?: item.optJSONObject("albuminfo")
+        if (resolvedAlbum != null) {
+            if (existingAlbum == null) enriched.put("album_info", JSONObject(resolvedAlbum.toString()))
+            else fillMissing(existingAlbum, resolvedAlbum)
+        }
+        val parsed = parseTrack(enriched) ?: track
+        val cover = parsed.coverUrl.ifBlank {
+            image(item, "sizable_cover", "album_sizable_cover", "imgurl", "cover", "pic", "image")
+                .ifBlank { image(resolvedAlbum, "sizable_cover", "cover", "imgurl", "pic", "image") }
+        }
+        return parsed.copy(
+            title = parsed.title.ifBlank { track.title },
+            artists = parsed.artists.ifBlank { track.artists },
+            album = parsed.album.ifBlank { track.album },
+            coverUrl = cover.ifBlank { track.coverUrl },
+        )
     }
 
     override suspend fun supportedQualities(id: Long): List<Quality> {
-        qualityOptions[id]?.let { return it }
+        qualityResources[id]?.let { return it.keys.sortedBy(Quality::rank) }
+        val session = session()
         val track = trackDocument(id)
+        val hash = first(track, "hash").lowercase()
         val resource = JSONObject().put("type", "audio").put("page_id", 0)
-            .put("hash", first(track, "hash")).put("album_id", number(track, "album_id"))
+            .put("hash", hash).put("album_id", number(track, "album_id"))
         val root = requestJson("$API/v2/get_res_privilege/lite", body = JSONObject().put("appid", 1005).put("area_code", 1)
             .put("behavior", "play").put("clientver", 20489).put("need_hash_offset", 1).put("relate", 1)
             .put("support_verify", 1).put("resource", JSONArray().put(resource)).put("qualities", JSONArray(
-                listOf("128", "320", "flac", "high", "multitrack", "viper_atmos", "viper_tape", "viper_clear", "super"))),
-            router = "media.store.kugou.com")
-        val document = objects(root, "data", "info", "list").firstOrNull() ?: return emptyList()
-        val options = objects(document, "relate_goods").filter { first(it, "status") == "1" }
-            .mapNotNull { good -> qualityFromCode(first(good, "quality")) }.distinct().sortedBy { it.rank }
-        if (options.isNotEmpty()) qualityOptions[id] = options
-        return options
+                listOf("128", "320", "flac", "high", "viper_atmos", "viper_tape", "viper_clear", "super", "multitrack"))),
+            checkStatus = false,
+            router = "media.store.kugou.com", session = session)
+        val resources = root.optJSONArray("data")?.let { data ->
+            (0 until data.length()).mapNotNull { data.optJSONObject(it) }
+        }.orEmpty().ifEmpty {
+            objects(root, "data", "info", "list")
+        }
+        val document = resources.firstOrNull { first(it, "hash").equals(hash, ignoreCase = true) }
+            ?: resources.singleOrNull() ?: return emptyList()
+        val albumId = validKugouId(first(document, "album_id"), first(track, "album_id")) ?: "0"
+        val albumAudioId = validKugouId(first(document, "album_audio_id", "mixsongid"),
+            first(track, "album_audio_id", "mixsongid")) ?: "0"
+        val trans = document.optJSONObject("trans_param")
+        // Every quality record can contain its own empty relate_goods array.
+        // Read the direct records so that those empty arrays cannot hide them.
+        val variants = buildList {
+            add(document)
+            val goods = document.optJSONArray("relate_goods")
+            if (goods != null) for (index in 0 until goods.length()) {
+                goods.optJSONObject(index)?.let(::add)
+            }
+        }
+        val entries = variants.mapNotNull { variant ->
+            val quality = qualityFromGood(variant) ?: return@mapNotNull null
+            val variantHash = first(variant, "hash", "Hash", "filehash").takeIf(String::isNotBlank)
+                ?: return@mapNotNull null
+            // need_ogg=1 uses the OGG resource for 128/320 when supplied.
+            // Viper resources can have level=0 and still carry a valid hash.
+            val playbackHash = when (quality) {
+                Quality.STANDARD -> first(trans, "ogg_128_hash")
+                Quality.HIGH -> first(trans, "ogg_320_hash")
+                else -> ""
+            }.ifBlank { variantHash }.lowercase()
+            quality to KugouQualityResource(playbackHash,
+                validKugouId(first(variant, "album_id"), albumId) ?: "0",
+                validKugouId(first(variant, "album_audio_id", "mixsongid"), albumAudioId) ?: "0")
+        }.distinctBy { it.first }
+        if (entries.isNotEmpty()) synchronized(this) {
+            verifySession(session)
+            qualityResources[id] = entries.toMap()
+        }
+        return entries.map { it.first }.sortedBy(Quality::rank)
     }
 
     override suspend fun restoreTrack(track: Track) {
@@ -727,53 +1014,81 @@ class KugouRepository(context: Context) : MusicRepository {
     }
 
     override suspend fun stream(id: Long, quality: Quality): Stream {
-        val session = session()
+        val session = playbackSession()
         val track = trackDocument(id)
-        val hash = first(track, "hash")
+        val hash = first(track, "hash_original", "hash").lowercase()
         if (hash.isBlank()) throw MusicApiException("酷狗歌曲缺少播放标识，请重新搜索")
-        var authorization = ""
-        var openTime = "0"
+        try {
+            supportedQualities(id)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: MusicApiException) {
+            if (error.code == 401 || error.code == 429) throw error
+        } catch (_: IOException) {
+            // Metadata failure must still allow the normal tracker request.
+        }
+        verifySession(session)
+        val known = qualityResources[id].orEmpty()
+        val originalResource = KugouQualityResource(hash, number(track, "album_id").toString(),
+            number(track, "album_audio_id", "mixsongid").toString())
+        val userAuthorization: String
         if (session.token.isNotBlank()) {
             val verify = requestJson("$API/v1/user_verify", params = mapOf("module_id" to "51"),
                 router = "trackercdngz.kugou.com", session = session)
-            val auth = first(verify.optJSONObject("data"), "auth")
-            if (auth.isBlank()) throw MusicApiException("酷狗未返回播放授权，请重新登录", 401)
-            val authorized = requestJson("$API/v1/authorization", params = mapOf("authorization" to auth, "module_id" to "51",
-                "album_audio_id" to number(track, "album_audio_id", "mixsongid").toString(), "clientver" to "11561", "hash" to hash),
-                router = "trackercdngz.kugou.com", session = session)
-            authorization = first(authorized.optJSONObject("data"), "auth")
-            openTime = first(authorized.optJSONObject("data"), "open_time").ifBlank { "0" }
-            if (authorization.isBlank() && openTime == "0") throw MusicApiException("酷狗未授权播放此歌曲，请检查账号权益")
-        }
-        val known = qualityOptions[id]
-        val options = QUALITY_CODES.keys.filter { candidate -> candidate.rank <= quality.rank && (known == null || candidate in known) }
+            userAuthorization = first(verify.optJSONObject("data"), "auth")
+            if (userAuthorization.isBlank()) throw MusicApiException("酷狗未返回播放授权，请重新登录", 401)
+        } else userAuthorization = ""
+        val options = QUALITY_CODES.keys.filter { candidate -> candidate.rank <= quality.rank && (known.isEmpty() || candidate in known) }
             .sortedByDescending { it.rank }.ifEmpty { listOf(Quality.STANDARD) }
         var lastError: MusicApiException? = null
+        var qualityFailure: String? = null
         for (candidate in options) {
             try {
-                val params = linkedMapOf("album_id" to number(track, "album_id").toString(), "area_code" to "1", "module" to "",
-                    "hash" to hash, "ssa_flag" to "is_fromtrack", "version" to "11430", "page_id" to "151369488",
-                    "quality" to QUALITY_CODES.getValue(candidate), "album_audio_id" to number(track, "album_audio_id", "mixsongid").toString(),
-                    "behavior" to "play", "pid" to "2", "cmd" to "26", "clientver" to "11561", "pidversion" to "3001",
-                    "cdnBackup" to "1", "ppage_id" to "463467626,350369493,788954147",
-                    "key" to KugouProtocol.streamKey(hash, session.mid, session.userId.toString()))
+                val resource = known[candidate] ?: originalResource
+                // The song authorization is bound to the selected quality's
+                // hash and album_audio_id, including each fallback candidate.
+                var authorization = ""
+                var openTime = "0"
+                if (userAuthorization.isNotBlank()) {
+                    val authorized = requestJson("$API/v1/authorization", params = mapOf("authorization" to userAuthorization,
+                        "module_id" to "51", "album_audio_id" to resource.albumAudioId, "clientver" to "11561", "hash" to resource.hash),
+                        router = "trackercdngz.kugou.com", session = session)
+                    authorization = first(authorized.optJSONObject("data"), "auth")
+                    openTime = first(authorized.optJSONObject("data"), "open_time").ifBlank { "0" }
+                    if (authorization.isBlank() && openTime == "0") {
+                        throw MusicApiException("酷狗未授权${candidate.labelFor(MusicPlatform.KUGOU)}，请检查此歌曲的账号权益")
+                    }
+                }
+                val params = linkedMapOf("album_id" to resource.albumId, "area_code" to "1", "module" to "",
+                    "hash" to resource.hash, "ssa_flag" to "is_fromtrack", "version" to "11430",
+                    "page_id" to if (session.concept) "967177915" else "151369488",
+                    "quality" to QUALITY_CODES.getValue(candidate), "album_audio_id" to resource.albumAudioId,
+                    "behavior" to "play", "pid" to if (session.concept) "411" else "2",
+                    "cmd" to "26", "clientver" to "11561", "pidversion" to "3001", "cdnBackup" to "1",
+                    "ppage_id" to if (session.concept) "356753938,823673182,967485191" else "463467626,350369493,788954147",
+                    "key" to KugouProtocol.streamKey(resource.hash, session.mid, session.userId.toString(), session.concept))
                 val signedIn = authorization.isNotBlank() || openTime != "0"
                 if (signedIn) params.putAll(mapOf("need_m" to "0", "need_ogg" to "1", "ptype" to "0", "mtype" to "0",
                     "module_id" to "51", "auth" to authorization, "open_time" to openTime))
                 else params["IsFreePart"] = "1"
                 val root = requestJson(if (signedIn) "$API/tracker/v5/url" else "$API/v5/url", params = params,
-                    router = if (signedIn) "" else "trackercdn.kugou.com", sign = false, session = session)
+                    router = if (signedIn) "" else "trackercdn.kugou.com", session = session)
                 val data = root.optJSONObject("data") ?: root
                 val url = playableUrl(data)
-                if (url.isBlank()) throw MusicApiException("酷狗未返回${candidate.label}资源，请检查歌曲版权和账号权益")
+                if (url.isBlank()) throw MusicApiException("酷狗未返回${candidate.labelFor(MusicPlatform.KUGOU)}资源，请检查歌曲版权和账号权益")
                 val actual = qualityFromCode(first(data, "quality", "quality_type")) ?: candidate
                 val trial = data.optJSONObject("free_part_info")
                 val trialStart = number(trial, "start_time", "start").takeIf { it > 0 }?.times(1000) ?: 0L
                 val trialEnd = number(trial, "end_time", "end").takeIf { it > 0 }?.times(1000)
                 val trialDuration = trialEnd?.minus(trialStart)?.takeIf { it > 0 }
-                return Stream(url, actual.labelFor(MusicPlatform.KUGOU) + if (trialDuration != null) " · 试听" else "", actual, trialDuration, trialStart)
+                val fallbackReason = if (actual.rank < quality.rank) {
+                    qualityFailure ?: "酷狗当前未返回${quality.labelFor(MusicPlatform.KUGOU)}资源"
+                } else null
+                return Stream(url, actual.labelFor(MusicPlatform.KUGOU) + if (trialDuration != null) " · 试听" else "",
+                    actual, trialDuration, trialStart, fallbackReason)
             } catch (error: MusicApiException) {
                 if (error.code == 401 || error.code == 429 || error.code in 500..599) throw error
+                if (qualityFailure == null) qualityFailure = error.message
                 lastError = error
             }
         }
@@ -781,33 +1096,251 @@ class KugouRepository(context: Context) : MusicRepository {
     }
 
     private fun playableUrl(data: JSONObject): String {
-        for (key in listOf("url", "backup_url", "play_url", "playurl")) {
+        for (key in listOf("url", "backupUrl", "backup_url", "play_url", "playurl")) {
             val value = data.opt(key)
             val urls = if (value is JSONArray) (0 until value.length()).map { value.optString(it) } else listOf(value as? String ?: "")
-            urls.map(::normalizeUrl).firstOrNull { it.startsWith("https://") || it.startsWith("http://") }?.let { return it }
+            // KuGou audio CDNs can serve signed HTTP URLs without a matching
+            // HTTPS endpoint. Preserve the transport chosen by the tracker.
+            urls.map { if (it.startsWith("//")) "https:$it" else it }
+                .firstOrNull { it.startsWith("https://") || it.startsWith("http://") }?.let { return it }
         }
         return ""
     }
 
     override suspend fun lyrics(id: Long): List<LyricLine> {
         val track = trackDocument(id)
-        val search = requestJson("https://lyrics.kugou.com/v1/search", params = mapOf("album_audio_id" to number(track, "album_audio_id").toString(),
-            "appid" to "1005", "clientver" to "20489", "duration" to number(track, "timelength").toString(),
-            "hash" to first(track, "hash"), "keyword" to first(track, "name", "filename"), "lrctxt" to "1", "man" to "no"),
-            clearDefaults = true, includeSession = false, sign = false)
-        val candidates = objects(search, "candidates", "data", "info")
-        val candidate = candidates.firstOrNull { it.optInt("krctype") == 1 || it.optInt("contenttype", -1) == 0 }
-            ?: candidates.firstOrNull() ?: return emptyList()
-        val root = requestJson("https://lyrics.kugou.com/download", params = mapOf("ver" to "1", "client" to "android",
-            "id" to first(candidate, "id"), "accesskey" to first(candidate, "accesskey"), "fmt" to "krc", "charset" to "utf8"), includeSession = false)
-        val encoded = first(root, "content")
-        if (encoded.isBlank()) return NeteaseRepository.parseLrc(first(root, "decodeContent"))
-        return withContext(Dispatchers.Default) {
-            val bytes = Base64.decode(encoded, Base64.DEFAULT)
-            if (bytes.size >= 4 && bytes.copyOfRange(0, 4).contentEquals(byteArrayOf(107, 114, 99, 49))) {
-                parseKrc(decodeKrc(bytes))
-            } else NeteaseRepository.parseLrc(bytes.toString(Charsets.UTF_8))
+        val title = first(track, "name", "filename")
+        val keyword = listOf(title, first(track, "singername")).filter(String::isNotBlank).joinToString(" ")
+        val duration = number(track, "timelength").takeIf { it > 0 }?.toString() ?: "-1"
+        val albumAudioId = number(track, "album_audio_id").takeIf { it > 0 }?.toString()
+        val hash = first(track, "hash_original", "hash")
+        val hashVariants = listOf(hash, hash.uppercase(), hash.lowercase())
+            .filter(String::isNotBlank)
+            .distinct()
+
+        val artist = first(track, "singername")
+        val searchFailures = mutableListOf<String>()
+        val downloadFailures = mutableListOf<String>()
+        val indexedParams = linkedMapOf(
+            "album_audio_id" to "0",
+            "appid" to KugouProtocol.APP_ID,
+            "clientver" to KugouProtocol.CLIENT_VERSION,
+            "duration" to "0",
+            "hash" to hashVariants.firstOrNull().orEmpty(),
+            "keyword" to "",
+            "lrctxt" to "1",
+            "man" to "no",
+        )
+        var foundCandidate = false
+        for (hashVariant in hashVariants) {
+            val hashParams = indexedParams + ("hash" to hashVariant)
+            val indexedCandidates = searchLyricCandidates("https://lyrics.kugou.com/v1/search", hashParams, searchFailures)
+            foundCandidate = foundCandidate || indexedCandidates.isNotEmpty()
+            downloadLyrics(indexedCandidates, title, artist, downloadFailures)?.let { return it }
         }
+
+        val legacyParams = linkedMapOf(
+            "ver" to "1",
+            "man" to "yes",
+            "client" to "mobi",
+            "keyword" to keyword,
+            "duration" to duration,
+            "lrctxt" to "1",
+        )
+        albumAudioId?.let { legacyParams["album_audio_id"] = it }
+        val durationVariants = listOf(duration, "-1").distinct()
+        for (hashVariant in hashVariants) {
+            for (durationVariant in durationVariants) {
+                val hashParams = legacyParams + mapOf("hash" to hashVariant, "duration" to durationVariant)
+                val legacyCandidates = searchLyricCandidates("https://krcs.kugou.com/search", hashParams, searchFailures)
+                foundCandidate = foundCandidate || legacyCandidates.isNotEmpty()
+                downloadLyrics(legacyCandidates, title, artist, downloadFailures)?.let { return it }
+            }
+        }
+
+        for (durationVariant in durationVariants) {
+            val keywordParams = legacyParams + ("duration" to durationVariant)
+            val keywordCandidates = searchLyricCandidates("https://krcs.kugou.com/search", keywordParams, searchFailures)
+            foundCandidate = foundCandidate || keywordCandidates.isNotEmpty()
+            downloadLyrics(keywordCandidates, title, artist, downloadFailures)?.let { return it }
+        }
+
+        downloadLyricsFromIndexedHashes(keyword, title, artist, searchFailures, downloadFailures)?.let { return it }
+
+        val keywordParams = indexedParams.toMutableMap().apply {
+            this["hash"] = ""
+            this["keyword"] = keyword
+        }
+        val keywordIndexedCandidates = searchLyricCandidates("https://lyrics.kugou.com/v1/search", keywordParams, searchFailures)
+        foundCandidate = foundCandidate || keywordIndexedCandidates.isNotEmpty()
+        downloadLyrics(keywordIndexedCandidates, title, artist, downloadFailures)?.let { return it }
+        if (foundCandidate) {
+            val detail = downloadFailures.firstOrNull()
+            throw MusicApiException(detail?.let { "酷狗歌词下载失败，$it" } ?: "酷狗找到了歌词候选，但歌词内容无法下载或解析")
+        }
+        val searchFailure = searchFailures.firstOrNull()
+        throw MusicApiException(searchFailure?.let { "酷狗歌词搜索请求失败，$it" } ?: "酷狗歌词搜索没有返回候选，请检查网络后重试")
+    }
+
+    private suspend fun downloadLyricsFromIndexedHashes(
+        keyword: String,
+        title: String,
+        artist: String,
+        searchFailures: MutableList<String>,
+        downloadFailures: MutableList<String>,
+    ): List<LyricLine>? {
+        val root = try {
+            requestJson("https://mobileservice.kugou.com/api/v3/lyric/search", params = mapOf(
+                "version" to "9108",
+                "highlight" to "1",
+                "keyword" to keyword,
+                "plat" to "0",
+                "pagesize" to "20",
+                "area_code" to "1",
+                "page" to "1",
+                "with_res_tag" to "1",
+            ), clearDefaults = true, includeSession = false, checkStatus = false, sign = false)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            searchFailures.add(error.message ?: "移动端歌词索引搜索失败")
+            return null
+        }
+
+        val rows = objects(root, "info", "data", "list")
+            .sortedWith(compareByDescending<JSONObject> {
+                first(it, "filename", "FileName").contains(title, ignoreCase = true)
+            }.thenByDescending {
+                first(it, "singername", "SingerName").equals(artist, ignoreCase = true)
+            })
+        for (row in rows.take(12)) {
+            val hashes = listOf(
+                first(row, "hash", "FileHash", "filehash", "audio_hash"),
+                first(row, "320hash", "HQFileHash", "HQHash", "hash_320"),
+                first(row, "sqhash", "SQHash", "SQFileHash", "ResFileHash"),
+            ).filter(String::isNotBlank).distinct()
+            val durationValue = number(row, "duration", "timelength", "timelen", "Duration")
+            val duration = when {
+                durationValue <= 0 -> "-1"
+                durationValue < 10_000 -> (durationValue * 1000).toString()
+                else -> durationValue.toString()
+            }
+            val rowKeyword = first(row, "filename", "FileName").ifBlank { keyword }
+            for (hash in hashes) {
+                val params = linkedMapOf(
+                    "ver" to "1",
+                    "man" to "yes",
+                    "client" to "mobi",
+                    "keyword" to rowKeyword,
+                    "duration" to duration,
+                    "hash" to hash,
+                    "lrctxt" to "1",
+                )
+                val candidates = searchLyricCandidates("https://krcs.kugou.com/search", params, searchFailures)
+                downloadLyrics(candidates, title, artist, downloadFailures)?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private suspend fun searchLyricCandidates(
+        url: String,
+        params: Map<String, String>,
+        failures: MutableList<String>,
+        clearDefaults: Boolean = true,
+    ): List<JSONObject> = try {
+        val deviceSession = session()
+        val clientTime = (System.currentTimeMillis() / 1000).toString()
+        val root = requestJson(url, params = params, clearDefaults = clearDefaults,
+            headers = mapOf("dfid" to deviceSession.dfid, "mid" to deviceSession.mid, "clienttime" to clientTime),
+            includeSession = false, checkStatus = false, session = deviceSession)
+        objects(root, "candidates", "data", "info")
+    } catch (error: CancellationException) {
+        throw error
+    } catch (error: Exception) {
+        failures.add(error.message ?: "歌词搜索请求失败")
+        emptyList()
+    }
+
+    private suspend fun downloadLyrics(
+        candidates: List<JSONObject>,
+        title: String,
+        artist: String,
+        failures: MutableList<String>,
+    ): List<LyricLine>? {
+        val ordered = candidates.asSequence()
+            .filter { first(it, "id").isNotBlank() && first(it, "accesskey").isNotBlank() }
+            .distinctBy { "${first(it, "id")}:${first(it, "accesskey")}" }
+            .sortedWith(compareByDescending<JSONObject> { first(it, "song", "name").equals(title, ignoreCase = true) }
+                .thenByDescending { first(it, "singer", "singername").equals(artist, ignoreCase = true) }
+                .thenByDescending { it.optInt("krctype") == 1 })
+            .toList()
+        if (candidates.isNotEmpty() && ordered.isEmpty()) {
+            failures.add("候选缺少歌词下载凭证")
+            return null
+        }
+        var lastFailure: String? = null
+        for (candidate in ordered.take(6)) {
+            val downloads = listOf(
+                Triple("https://lyrics.kugou.com/download", "android", "krc"),
+                Triple("https://lyrics.kugou.com/download", "android", "lrc"),
+                Triple("https://lyrics.kugou.com/download", "pc", "lrc"),
+                Triple("https://krcs.kugou.com/download", "pc", "lrc"),
+                Triple("https://krcs.kugou.com/download", "pc", "krc"),
+            )
+            for ((endpoint, client, format) in downloads) {
+                try {
+                    val root = requestJson(endpoint, params = mapOf(
+                        "ver" to "1",
+                        "client" to client,
+                        "id" to first(candidate, "id"),
+                        "accesskey" to first(candidate, "accesskey"),
+                        "fmt" to format,
+                        "charset" to "utf8",
+                    ), includeSession = false, checkStatus = false)
+                    val content = first(root, "content")
+                    val decodeAsKrc = format == "krc" && root.optInt("contenttype", -1) == 0
+                    val decoded = decodeLyricContent(content, first(root, "decodeContent"), decodeAsKrc)
+                    val lines = parseDownloadedLyrics(decoded)
+                    if (lines.isNotEmpty()) return lines
+                    lastFailure = if (content.isBlank() && decoded.isBlank()) "下载响应没有歌词内容" else "下载响应中的歌词无法解析"
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    lastFailure = error.message ?: "歌词下载请求失败"
+                    // Try the other available lyric formats and candidates.
+                }
+            }
+        }
+        lastFailure?.let(failures::add)
+        return null
+    }
+
+    private suspend fun decodeLyricContent(content: String, decodedContent: String, decodeAsKrc: Boolean): String {
+        if (content.isBlank()) return decodedContent
+        val decoded = try {
+            withContext(Dispatchers.Default) {
+                val bytes = Base64.decode(content, Base64.DEFAULT)
+                val hasKrcHeader = bytes.size >= 4 && bytes.copyOfRange(0, 4)
+                    .contentEquals(byteArrayOf(107, 114, 99, 49))
+                if (hasKrcHeader || decodeAsKrc) {
+                    decodeKrc(bytes)
+                } else {
+                    bytes.toString(Charsets.UTF_8)
+                }
+            }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            ""
+        }
+        return decoded.ifBlank { decodedContent }
+    }
+
+    private fun parseDownloadedLyrics(content: String): List<LyricLine> {
+        if (content.isBlank()) return emptyList()
+        val krcLines = parseKrc(content)
+        return krcLines.ifEmpty { NeteaseRepository.parseLrc(content) }
     }
 
     private suspend fun cloudRequest(path: String, body: JSONObject, session: KugouSession, encodeBase64: Boolean = false): JSONObject {
@@ -851,13 +1384,15 @@ class KugouRepository(context: Context) : MusicRepository {
     ): JSONObject = withContext(Dispatchers.IO) {
         val all = linkedMapOf<String, String>()
         if (!clearDefaults) {
-            all.putAll(mapOf("dfid" to session.dfid, "mid" to session.mid, "uuid" to "-", "appid" to "1005",
-                "clientver" to "20489", "clienttime" to (System.currentTimeMillis() / 1000).toString()))
+            all.putAll(mapOf("dfid" to session.dfid, "mid" to session.mid, "uuid" to "-",
+                "appid" to if (session.concept) KugouProtocol.CONCEPT_APP_ID else KugouProtocol.APP_ID,
+                "clientver" to if (session.concept) KugouProtocol.CONCEPT_CLIENT_VERSION else KugouProtocol.CLIENT_VERSION,
+                "clienttime" to (System.currentTimeMillis() / 1000).toString()))
             if (includeSession && session.token.isNotBlank()) all.putAll(mapOf("token" to session.token, "userid" to session.userId.toString()))
         }
         all.putAll(params)
         val data = body?.toString().orEmpty()
-        if (sign && !all.containsKey("signature")) all["signature"] = KugouProtocol.signature(all, data, web)
+        if (sign && !all.containsKey("signature")) all["signature"] = KugouProtocol.signature(all, data, web, session.concept)
         val target = url.toHttpUrlOrNull()?.newBuilder() ?: throw MusicApiException("酷狗请求地址无效")
         all.forEach { (key, value) -> target.setQueryParameter(key, value) }
         val request = requestBuilder(target.build().toString(), all).apply {
@@ -865,7 +1400,16 @@ class KugouRepository(context: Context) : MusicRepository {
             headers.forEach { (key, value) -> header(key, value) }
             if (post) post(data.toRequestBody("application/json; charset=utf-8".toMediaType())) else get()
         }.build()
-        parseResponse(execute(request, session)).also { if (checkStatus) validate(it) }
+        parseResponse(execute(request, session)).also { response ->
+            if (checkStatus) try {
+                validate(response)
+            } catch (error: MusicApiException) {
+                if (session.concept && error.code == 401) {
+                    throw MusicApiException("酷狗概念版播放授权已过期，请在账号页重新完成概念版会员授权", 401, error)
+                }
+                throw error
+            }
+        }
     }
 
     private fun requestBuilder(url: String, params: Map<String, String>): Request.Builder = Request.Builder().url(url)
@@ -900,21 +1444,26 @@ class KugouRepository(context: Context) : MusicRepository {
     }
 
     private fun parseResponse(bytes: ByteArray): JSONObject = try {
-        JSONObject(bytes.toString(Charsets.UTF_8).removePrefix("\uFEFF"))
+        val response = bytes.toString(Charsets.UTF_8).removePrefix("\uFEFF")
+            .replace("<!--KG_TAG_RES_START-->", "")
+            .replace("<!--KG_TAG_RES_END-->", "")
+            .trim()
+        JSONObject(response)
     } catch (error: Exception) {
         throw MusicApiException("酷狗返回格式无法读取，请稍后重试", cause = error)
     }
 
     private fun validate(root: JSONObject) {
-        val code = listOf("error_code", "errcode", "errno").map { number(root, it) }.firstOrNull { it != 0L } ?: 0L
-        if (code == 0L && first(root, "status") !in setOf("0", "2")) return
+        val code = listOf("error_code", "errcode", "errno").map { number(root, it) }
+            .firstOrNull { it != 0L && it != 200L } ?: 0L
+        if (code == 0L && first(root, "status") != "0") return
         val hint = when (code) {
             20006L -> "酷狗接口验证失败，请稍后重试"
             20014L -> "当前网络登录次数过多，请稍后重试"
             20015L -> "验证码发送次数过多，请明天重试"
             20020L -> "验证码已失效，请重新获取"
             20021L -> "验证码错误，请检查后重试"
-            20028L, 34123L, 34139L -> "酷狗要求完成安全验证，请先在酷狗官方应用中处理后重新登录"
+            20028L, 34123L, 34139L -> "酷狗要求完成设备安全验证，请先在酷狗官方应用中处理后重新登录"
             30786L -> "密码错误次数过多，请明天重试"
             34105L -> "酷狗账号已冻结，请在官方应用中处理"
             else -> "酷狗拒绝了此次请求"
@@ -923,8 +1472,8 @@ class KugouRepository(context: Context) : MusicRepository {
         if (code in setOf(20017L, 20018L) || message.contains("登录失效") || message.contains("登录过期")) {
             throw MusicApiException("酷狗登录已过期，请重新登录", 401)
         }
-        if (code in setOf(20028L, 34123L, 34139L) || first(root, "status") == "2") throw MusicApiException(
-            "酷狗要求完成安全验证，请在酷狗官方应用中处理后重试", 429)
+        if (code in setOf(20028L, 34123L, 34139L)) throw MusicApiException(
+            "酷狗要求完成设备安全验证，请先在酷狗官方应用中处理后重新登录", 429)
         throw MusicApiException("$message${if (code == 0L) "" else "（错误码 $code）"}", code.toInt())
     }
 
@@ -935,6 +1484,16 @@ class KugouRepository(context: Context) : MusicRepository {
         val token = first(saved, "token")
         if (requireLogin && (userId <= 0 || token.isBlank())) throw MusicApiException("请先登录酷狗音乐", 401)
         return KugouSession(userId, token, first(saved, "mid").ifBlank { mid }, first(saved, "dfid").ifBlank { dfid }, revision.get())
+    }
+
+    @Synchronized
+    private fun playbackSession(): KugouSession {
+        val current = session()
+        val authorized = store.read()?.let(::JSONObject)?.optJSONObject("concept_playback") ?: return current
+        if (number(authorized, "userid") != current.userId || first(authorized, "token").isBlank()) return current
+        return current.copy(token = first(authorized, "token"),
+            mid = first(authorized, "mid").ifBlank { current.mid },
+            dfid = first(authorized, "dfid").ifBlank { current.dfid }, concept = true)
     }
 
     private fun verifySession(session: KugouSession) {
@@ -967,6 +1526,9 @@ class KugouRepository(context: Context) : MusicRepository {
     private fun parsePlaylist(value: JSONObject, session: KugouSession, inLibrary: Boolean, totalVersion: Long = 0): Playlist? {
         val raw = JSONObject(value.toString())
         raw.optJSONObject("extra")?.let { extra -> extra.keys().forEach { if (!raw.has(it)) raw.put(it, extra.opt(it)) } }
+        listOf("list_info", "playlist_info", "base_info").forEach { key ->
+            raw.optJSONObject(key)?.let { nested -> fillMissing(raw, nested) }
+        }
         val listId = number(raw, "listid", "list_id").takeIf { it > 0 }
         val global = first(raw, "global_collection_id", "list_create_gid", "gid", "specialid")
         if (listId == null && global.isBlank()) return null
@@ -975,11 +1537,13 @@ class KugouRepository(context: Context) : MusicRepository {
         if (name.isBlank()) return null
         val type = raw.optInt("type", 0)
         val owner = if (inLibrary && type == 0) session.userId else number(raw, "list_create_userid", "create_user_id", "userid", "suid")
-        val favorite = inLibrary && type == 0 && (name in setOf("我喜欢", "我喜欢的音乐", "喜欢的音乐") ||
-            raw.optInt("is_def") in 1..2 || raw.optInt("is_default") == 1)
+        val definition = raw.optInt("is_def", 0)
+        val favorite = inLibrary && type == 0 && (definition == 2 ||
+            (definition != 1 && name in setOf("我喜欢", "我喜欢的音乐", "喜欢的音乐")))
         val playlist = Playlist(id, if (favorite) "我喜欢的音乐" else name,
-            image(raw, "flexible_cover", "pic", "cover", "imgurl", "sizable_cover"),
-            number(raw, "song_count", "song_num", "songnum", "songcount", "count").toInt(), owner,
+            image(raw, "flexible_cover", "list_cover", "cover_url", "cover_img", "playlist_cover", "pic_url",
+                "pic", "cover", "imgurl", "img", "sizable_cover", "listpic"),
+            number(raw, "song_count", "song_num", "songnum", "songcount", "count", "total_count").toInt(), owner,
             subscribed = inLibrary && type == 1, isFavorites = favorite)
         playlistsById[id] = KugouPlaylistRef(playlist, raw, listId, global, inLibrary, type, totalVersion)
         return playlist
@@ -987,15 +1551,18 @@ class KugouRepository(context: Context) : MusicRepository {
 
     private fun parseTrack(value: JSONObject): Track? {
         val raw = JSONObject(value.toString())
-        listOf("info", "base", "audio_info", "audio", "song", "song_info").forEach { key ->
+        listOf("info", "base", "audio_info", "audio", "song", "song_info", "songinfo", "track", "music", "AudioInfo", "SongInfo").forEach { key ->
             raw.optJSONObject(key)?.let { nested -> nested.keys().forEach { if (!raw.has(it)) raw.put(it, nested.opt(it)) } }
         }
-        val hash = first(raw, "hash", "FileHash", "filehash", "audio_hash", "hash_128").lowercase()
+        val originalHash = first(raw, "hash", "FileHash", "filehash", "audio_hash", "hash_128").trim()
+        val hash = originalHash.lowercase()
         if (hash.isBlank()) return null
         val id = stableId("kugou-track:$hash")
-        val authors = objects(raw, "authors", "singers", "Singers", "SingerInfo")
-        var artist = authors.map { text(first(it, "author_name", "AuthorName", "name", "singername")) }.filter(String::isNotBlank).joinToString(" / ")
-        if (artist.isBlank()) artist = text(first(raw, "singername", "SingerName", "author_name", "AuthorName", "artist", "singer"))
+        val authors = artistObjects(raw)
+        var artist = authors.map {
+            text(first(it, "author_name", "AuthorName", "artist_name", "ArtistName", "singername", "singer_name", "SingerName", "name"))
+        }.filter(String::isNotBlank).distinct().joinToString(" / ")
+        if (artist.isBlank()) artist = artistNames(raw)
         var title = text(first(raw, "songname", "SongName", "song_name", "audio_name", "ori_audio_name", "name", "title"))
         val filename = text(first(raw, "filename", "FileName"))
         if (title.isBlank() && filename.contains(" - ")) {
@@ -1006,11 +1573,18 @@ class KugouRepository(context: Context) : MusicRepository {
         if (artist.isNotBlank() && title.startsWith("$artist - ")) title = title.removePrefix("$artist - ")
         if (title.isBlank()) return null
         val albumInfo = raw.optJSONObject("album_info") ?: raw.optJSONObject("albuminfo")
+            ?: raw.optJSONObject("AlbumInfo") ?: raw.optJSONObject("album")
         val trans = raw.optJSONObject("trans_param")
-        val albumId = first(raw, "album_id", "AlbumID", "albumid", "AlbumId").ifBlank { first(albumInfo, "album_id", "id") }
-        val album = text(first(raw, "album_name", "AlbumName", "albumname").ifBlank { first(albumInfo, "album_name", "name") })
-        val cover = image(raw, "album_sizable_cover", "sizable_cover", "Image", "image", "imgurl", "album_img", "cover", "pic")
-            .ifBlank { image(trans, "union_cover") }.ifBlank { image(albumInfo, "sizable_cover", "cover") }
+        val albumId = validKugouId(
+            first(raw, "album_id", "AlbumID", "albumid", "AlbumId"),
+            first(albumInfo, "album_id", "albumid", "AlbumID", "AlbumId", "id"),
+        ).orEmpty()
+        val album = text(first(raw, "album_name", "AlbumName", "albumname", "album_title", "album")
+            .ifBlank { first(albumInfo, "album_name", "AlbumName", "albumname", "name", "title") })
+        val cover = image(raw, "album_sizable_cover", "sizable_cover", "Image", "image", "imgurl", "album_img",
+            "cover_url", "cover", "pic", "AlbumPic")
+            .ifBlank { image(trans, "union_cover", "cover") }
+            .ifBlank { image(albumInfo, "sizable_cover", "album_sizable_cover", "cover", "imgurl", "img", "pic", "image") }
         val duration = when {
             raw.has("timelen") -> raw.optLong("timelen")
             raw.has("timelength") -> raw.optLong("timelength")
@@ -1020,32 +1594,45 @@ class KugouRepository(context: Context) : MusicRepository {
             raw.has("Duration") -> raw.optLong("Duration") * 1000
             else -> raw.optLong("duration").let { if (it in 1..9999) it * 1000 else it }
         }.coerceAtLeast(0)
-        raw.put("hash", hash).put("name", title).put("singername", artist).put("album_id", albumId).put("timelength", duration)
-        raw.put("album_audio_id", first(raw, "album_audio_id", "mixsongid", "MixSongID", "audio_id"))
+        raw.put("hash", hash).put("hash_original", originalHash)
+            .put("name", title).put("singername", artist).put("album_id", albumId).put("timelength", duration)
+        raw.put("album_audio_id", first(raw, "album_audio_id", "mixsongid", "MixSongID", "audio_id", "mixid", "MixId"))
         val previous = tracks[id]
         if (previous != null) previous.keys().forEach { if (!raw.has(it) || first(raw, it).isBlank()) raw.put(it, previous.opt(it)) }
         tracks[id] = raw
-        val artistIds = authors.map { first(it, "author_id", "AuthorId", "id", "singerid") }.ifEmpty {
-            listOf(first(raw, "singerid", "SingerId", "author_id"))
-        }
+        val artistIdKeys = arrayOf(
+            "author_id", "authorid", "AuthorId", "AuthorID", "artist_id", "artistid", "ArtistId",
+            "singer_id", "singerid", "SingerId", "SingerID", "id",
+        )
+        val artistIds = authors.mapNotNull { author -> validKugouId(first(author, *artistIdKeys)) }
+            .distinct().ifEmpty {
+                listOfNotNull(validKugouId(first(raw, *artistIdKeys)))
+            }
         return Track(id, title, artist, album, cover, duration, null, hash, artistIds, albumId,
             sourceAudioId = first(raw, "album_audio_id"))
     }
 
     private fun parseArtist(raw: JSONObject): MusicArtist? {
-        val id = first(raw, "author_id", "AuthorId", "singerid", "SingerId", "id")
-        val name = text(first(raw, "author_name", "AuthorName", "singername", "SingerName", "name"))
-        if (id.isBlank() || name.isBlank()) return null
-        return MusicArtist(id, name, image(raw, "sizable_avatar", "avatar", "imgurl", "Avatar"), MusicPlatform.KUGOU)
+        val id = validKugouId(first(raw, "author_id", "authorid", "AuthorId", "AuthorID", "artist_id", "artistid", "ArtistId",
+            "singer_id", "singerid", "SingerId", "SingerID", "id")) ?: return null
+        val name = artistNames(raw)
+        if (name.isBlank()) return null
+        return MusicArtist(id, name, image(raw, "sizable_avatar", "avatar", "imgurl", "Avatar", "headurl", "image_url"), MusicPlatform.KUGOU)
     }
 
     private fun parseAlbum(raw: JSONObject): MusicAlbum? {
-        val id = first(raw, "album_id", "AlbumID", "AlbumId", "albumid", "id")
-        val name = text(first(raw, "album_name", "AlbumName", "albumname", "name"))
-        if (id.isBlank() || name.isBlank()) return null
-        return MusicAlbum(id, name, text(first(raw, "author_name", "AuthorName", "singername", "SingerName")),
-            image(raw, "sizable_cover", "Image", "img", "cover", "imgurl", "AlbumPic"),
-            number(raw, "song_count", "SongCount", "songcount").toInt(), MusicPlatform.KUGOU)
+        val detail = raw.optJSONObject("album_info") ?: raw.optJSONObject("albuminfo") ?: raw
+        val resolvedId = validKugouId(
+            first(raw, "album_id", "AlbumID", "AlbumId", "albumid"),
+            first(detail, "album_id", "AlbumID", "AlbumId", "albumid"),
+            first(raw, "id"),
+            first(detail, "id"),
+        ) ?: return null
+        val name = text(first(detail, "album_name", "AlbumName", "albumname", "name", "title"))
+        if (name.isBlank()) return null
+        return MusicAlbum(resolvedId, name, artistNames(detail).ifBlank { artistNames(raw) },
+            image(detail, "sizable_cover", "album_sizable_cover", "Image", "img", "cover", "imgurl", "AlbumPic", "pic", "image"),
+            number(detail, "song_count", "SongCount", "songcount", "audio_count", "count", "total_count").toInt(), MusicPlatform.KUGOU)
     }
 
     private fun trackDocument(id: Long): JSONObject = tracks[id]?.let { JSONObject(it.toString()) }
@@ -1081,6 +1668,10 @@ class KugouRepository(context: Context) : MusicRepository {
 
     private fun number(value: JSONObject?, vararg keys: String): Long = first(value, *keys).toLongOrNull() ?: 0
 
+    private fun validKugouId(vararg values: String): String? = values.firstOrNull { value ->
+        value.toLongOrNull()?.let { it > 0 } == true
+    }
+
     private fun image(value: JSONObject?, vararg keys: String): String {
         if (value == null) return ""
         for (key in keys) {
@@ -1106,6 +1697,16 @@ class KugouRepository(context: Context) : MusicRepository {
     private fun stableId(value: String): Long = (ByteBuffer.wrap(MessageDigest.getInstance("SHA-256")
         .digest(value.toByteArray(Charsets.UTF_8)), 0, 8).long and Long.MAX_VALUE).coerceAtLeast(1)
     private fun merge(target: JSONObject, source: JSONObject) { source.keys().forEach { target.put(it, source.opt(it)) } }
+    private fun fillMissing(target: JSONObject, source: JSONObject) {
+        source.keys().forEach { key ->
+            val current = target.opt(key)
+            val missing = !target.has(key) || current == null || current == JSONObject.NULL ||
+                (current is String && current.isBlank()) ||
+                (current is JSONObject && current.length() == 0) ||
+                (current is JSONArray && current.length() == 0)
+            if (missing) target.put(key, source.opt(key))
+        }
+    }
 
     private fun decodeKrc(bytes: ByteArray): String {
         val key = intArrayOf(64, 71, 97, 119, 94, 50, 116, 71, 81, 54, 49, 45, 206, 210, 110, 105)
@@ -1117,9 +1718,13 @@ class KugouRepository(context: Context) : MusicRepository {
             val buffer = ByteArray(8192)
             while (!inflater.finished()) {
                 val count = inflater.inflate(buffer)
-                if (count == 0) throw MusicApiException("酷狗逐字歌词数据不完整")
-                if (output.size() + count > 8 * 1024 * 1024) throw MusicApiException("酷狗歌词内容过大")
-                output.write(buffer, 0, count)
+                if (count > 0) {
+                    if (output.size() + count > 8 * 1024 * 1024) throw MusicApiException("酷狗歌词内容过大")
+                    output.write(buffer, 0, count)
+                } else if (!inflater.finished()) {
+                    val reason = if (inflater.needsDictionary()) "酷狗歌词缺少解压字典" else "酷狗逐字歌词数据不完整"
+                    throw MusicApiException(reason)
+                }
             }
             return output.toByteArray().toString(Charsets.UTF_8)
         } finally {
@@ -1158,7 +1763,27 @@ class KugouRepository(context: Context) : MusicRepository {
         }.sortedBy { it.startMs }.toList()
     }
 
-    private fun qualityFromCode(code: String): Quality? = QUALITY_CODES.entries.firstOrNull { it.value.equals(code, true) }?.key
+    private fun qualityFromGood(good: JSONObject): Quality? {
+        qualityFromCode(first(good, "quality", "quality_type"))?.let { return it }
+        return when (number(good, "level")) {
+            1L, 2L -> Quality.STANDARD
+            4L -> Quality.HIGH
+            5L -> Quality.LOSSLESS
+            6L -> Quality.HIRES
+            else -> null
+        }
+    }
+
+    private fun qualityFromCode(code: String): Quality? {
+        val normalized = code.trim().lowercase()
+        return QUALITY_CODES.entries.firstOrNull { it.value.equals(normalized, true) }?.key ?: when (normalized) {
+            "128k", "ogg", "standard" -> Quality.STANDARD
+            "320k" -> Quality.HIGH
+            "lossless" -> Quality.LOSSLESS
+            "hires" -> Quality.HIRES
+            else -> null
+        }
+    }
 
     private companion object {
         const val API = "https://gateway.kugou.com"

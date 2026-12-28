@@ -4,6 +4,17 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
+import android.widget.Toast
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.flow.catch
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.UUID
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -41,6 +52,7 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
 import androidx.compose.ui.text.TextRange
@@ -48,10 +60,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ai.assistance.koisuru.musicdemo.*
+import com.ai.assistance.koisuru.musicdemo.data.PersonaLocalPlaylist
 
 private fun musicColors(dark: Boolean, accent: Color) = if (dark) darkColorScheme(
     primary = accent, onPrimary = accent.foreground(),
@@ -78,7 +92,7 @@ private enum class MusicPage(val title: String = "Koisuru Music") {
 private data class MusicRoute(val page: MusicPage, val item: MusicItem? = null)
 
 @Composable
-fun MusicApp(controller: MusicController) {
+fun MusicApp(controller: MusicController, initialInvitation: MusicInvitation? = null) {
     val context = LocalContext.current
     val settingsStore = remember(context) { MusicSettingsStore(context) }
     var settings by remember { mutableStateOf(settingsStore.load()) }
@@ -86,8 +100,15 @@ fun MusicApp(controller: MusicController) {
     var showSettingsGuide by rememberSaveable { mutableStateOf(!settingsStore.hasSeenSettingsGuide()) }
     var brandBounds by remember { mutableStateOf<Rect?>(null) }
     fun updateSettings(value: MusicSettings) {
+        val previous = settings
         settings = value
         settingsStore.save(value)
+        if (previous.allowOtherAppsAudio != value.allowOtherAppsAudio) {
+            controller.setAllowOtherAppsAudio(value.allowOtherAppsAudio)
+        }
+        if (previous.gaplessPlayback != value.gaplessPlayback) {
+            controller.setGaplessPlayback(value.gaplessPlayback)
+        }
     }
     val keyboard = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
@@ -110,15 +131,157 @@ fun MusicApp(controller: MusicController) {
     val colors = remember(settings.darkMode, source.color, settings.accentTone) {
         musicColors(settings.darkMode, source.color.withTone(settings.accentTone))
     }
+    val deviceDensity = LocalDensity.current
+    val appDensity = remember(deviceDensity, settings.appDpiScale) {
+        Density(deviceDensity.density * settings.appDpiScale, deviceDensity.fontScale)
+    }
     MaterialTheme(colorScheme = colors) {
-      CompositionLocalProvider(LocalContentColor provides colors.onSurface) {
+      CompositionLocalProvider(
+        LocalDensity provides appDensity,
+        LocalContentColor provides colors.onSurface,
+      ) {
         val state by controller.state.collectAsStateWithLifecycle()
+        val personaPlaylists by controller.personaPlaylists.state.collectAsStateWithLifecycle()
+        val listeningError by controller.listeningBridge.error.collectAsStateWithLifecycle()
+        val chatDestination by controller.listeningBridge.chatDestination.collectAsStateWithLifecycle()
+        val chatAvatarSource by controller.listeningBridge.chatAvatarSource.collectAsStateWithLifecycle()
         var tab by rememberSaveable { mutableIntStateOf(0) }
         var query by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue()) }
         var showLogin by rememberSaveable { mutableStateOf(false) }
+        var conceptPlaybackAuthorization by rememberSaveable(state.platform) { mutableStateOf(false) }
         var showPlayer by rememberSaveable { mutableStateOf(false) }
         var playerLyricsVisible by rememberSaveable { mutableStateOf(false) }
-        var listeningTogetherConnected by rememberSaveable { mutableStateOf(false) }
+        val togetherStore = remember(context) { ListeningTogetherStore(context) }
+        var listeningInvitation by remember { mutableStateOf(togetherStore.load()) }
+        var roomSnapshot by remember { mutableStateOf(listeningInvitation?.let { togetherStore.loadRoom(it.id) }) }
+        var roomObservationAttempt by remember { mutableIntStateOf(0) }
+        var pendingInvitation by rememberSaveable { mutableStateOf<String?>(null) }
+        var togetherOptionsOpen by remember { mutableStateOf(false) }
+        val invitationScope = rememberCoroutineScope()
+        val lifecycleOwner = LocalLifecycleOwner.current
+        val inviteLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            val expected = pendingInvitation
+            pendingInvitation = null
+            if (result.resultCode == Activity.RESULT_OK && expected != null) {
+                try {
+                    val receipt = requireNotNull(result.data)
+                    require(receipt.getIntExtra(MusicPluginContract.EXTRA_PROTOCOL_VERSION, 0) == MusicInvitationContract.API_VERSION)
+                    val invitation = MusicInvitationJsonCodec.decode(requireNotNull(receipt.getStringExtra(MusicInvitationContract.EXTRA_INVITATION)))
+                    require(invitation.companionId.isNotBlank() && invitation.companionName.isNotBlank())
+                    require(invitation.copy(companionId = "", companionName = "") == MusicInvitationJsonCodec.decode(expected))
+                    invitationScope.launch {
+                        try {
+                            withContext(Dispatchers.IO) {
+                                togetherStore.save(invitation, receipt)
+                                val payload = requireNotNull(receipt.getStringExtra(MusicInvitationContract.EXTRA_ROOM_STATE))
+                                togetherStore.saveRoom(MusicRoomSnapshot.fromJson(org.json.JSONObject(payload)))
+                            }
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            Toast.makeText(context, "邀请已发送，一起听状态暂时无法保存", Toast.LENGTH_LONG).show()
+                        }
+                        roomSnapshot = togetherStore.loadRoom(invitation.id)
+                        listeningInvitation = invitation
+                        Toast.makeText(context, "已邀请 ${invitation.companionName} 一起听", Toast.LENGTH_SHORT).show()
+                    }
+                } catch (_: Exception) {
+                    Toast.makeText(context, "邀请结果无法读取，请更新 Koisuru 后重试", Toast.LENGTH_LONG).show()
+                }
+            } else {
+                result.data?.getStringExtra(MusicInvitationContract.EXTRA_ERROR)?.let {
+                    Toast.makeText(context, it, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+        fun inviteContact() {
+            val track = state.current ?: return
+            if (pendingInvitation != null) return
+            try {
+                val invitation = MusicInvitation(
+                    id = UUID.randomUUID().toString(), platform = state.platform.name,
+                    trackId = track.id, sourceId = track.sourceId, sourceAudioId = track.sourceAudioId,
+                    title = track.title, artists = track.artists, album = track.album,
+                    coverUrl = track.coverUrl, durationMs = track.durationMs,
+                ).validated()
+                val intent = MusicInvitationClient.inviteIntent(context, invitation)
+                pendingInvitation = MusicInvitationJsonCodec.encode(invitation).toString()
+                inviteLauncher.launch(intent)
+            } catch (error: RuntimeException) {
+                pendingInvitation = null
+                Toast.makeText(context, error.message ?: "无法打开 Koisuru 联系人", Toast.LENGTH_LONG).show()
+            }
+        }
+        DisposableEffect(lifecycleOwner, togetherStore) {
+            val observer = LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_RESUME) listeningInvitation = togetherStore.load()
+            }
+            lifecycleOwner.lifecycle.addObserver(observer)
+            onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        }
+        LaunchedEffect(lifecycleOwner, listeningInvitation?.id, roomObservationAttempt) {
+            val invitation = listeningInvitation ?: return@LaunchedEffect
+            lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                MusicInvitationClient.observeRoom(context, invitation.id).catch { error ->
+                    if (error is CancellationException) throw error
+                    emit(MusicRoomSnapshot(invitation.id, MusicRoomStatus.FAILED, "暂时无法获取角色响应，请打开 Koisuru 后重试"))
+                }.collect { snapshot ->
+                    if (snapshot.invitationId == listeningInvitation?.id) {
+                        roomSnapshot = snapshot
+                        try {
+                            withContext(Dispatchers.IO) { togetherStore.saveRoom(snapshot) }
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            Toast.makeText(context, "房间状态暂时无法保存", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+            }
+        }
+        LaunchedEffect(roomSnapshot?.invitationId, roomSnapshot?.status) {
+            val closed = roomSnapshot?.takeIf { it.isClosed } ?: return@LaunchedEffect
+            if (listeningInvitation?.id != closed.invitationId) return@LaunchedEffect
+            togetherOptionsOpen = false
+            try {
+                withContext(Dispatchers.IO) { togetherStore.clearIfMatches(closed.invitationId) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                Toast.makeText(context, "房间退出状态暂时无法保存", Toast.LENGTH_SHORT).show()
+            }
+            if (listeningInvitation?.id == closed.invitationId && roomSnapshot?.isClosed == true) {
+                listeningInvitation = null
+                roomSnapshot = null
+                if (closed.status == MusicRoomStatus.DECLINED) {
+                    Toast.makeText(context, closed.response.ifBlank { "角色拒绝了邀请，已退出等待房间" }, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+        LaunchedEffect(initialInvitation?.id) {
+            val invitation = initialInvitation ?: return@LaunchedEffect
+            listeningInvitation = invitation
+            roomSnapshot = togetherStore.loadRoom(invitation.id)
+            try {
+                withContext(Dispatchers.IO) { togetherStore.save(invitation) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                Toast.makeText(context, "一起听状态暂时无法保存", Toast.LENGTH_SHORT).show()
+            }
+            val platform = MusicPlatform.valueOf(invitation.platform)
+            val current = controller.state.value
+            // Opening an invitation card while the same track is already playing must only
+            // restore the room, never restart the current playback position.
+            if (current.platform != platform || current.current?.id != invitation.trackId) {
+                if (current.platform != platform) controller.setPlatform(platform)
+                val track = Track(id = invitation.trackId, title = invitation.title, artists = invitation.artists,
+                    album = invitation.album, coverUrl = invitation.coverUrl, durationMs = invitation.durationMs,
+                    sourceId = invitation.sourceId, sourceAudioId = invitation.sourceAudioId)
+                controller.play(track, listOf(track))
+            }
+            showPlayer = true
+        }
         var detail by rememberSaveable { mutableStateOf<MusicPage?>(null) }
         val itemStack = remember(state.platform) { mutableStateListOf<MusicItem>() }
         var category by rememberSaveable(state.query, state.platform) { mutableIntStateOf(0) }
@@ -180,7 +343,7 @@ fun MusicApp(controller: MusicController) {
         fun openArtistDetails(artist: MusicArtist) = openItem(artist)
         fun openAlbumDetails(album: MusicAlbum) = openItem(album)
         fun openSongAlbum(track: Track) {
-            if (track.albumId.isNotBlank()) openAlbumDetails(track.albumFor(state.platform)) else openTrackDetails(track)
+            if (track.hasAlbumReference(state.platform)) openAlbumDetails(track.albumFor(state.platform)) else openTrackDetails(track)
         }
         fun openDaily() {
             if (state.account == null) showLogin = true
@@ -292,10 +455,12 @@ fun MusicApp(controller: MusicController) {
                                         selectedCategory = category, onCategory = { category = it },
                                         onAlbumDetails = ::openAlbumDetails, onTrackDetails = ::openTrackDetails,
                                         onArtistDetails = ::openArtistDetails)
-                                    MusicPage.Library -> MyMusicScreen(state, onLogin = { showLogin = true }, onPlaylist = ::openPlaylist,
+                                    MusicPage.Library -> MyMusicScreen(state, personaPlaylists.filter { it.ownerKey.startsWith("${state.platform.name}:") },
+                                        onLogin = { showLogin = true }, onPlaylist = ::openPlaylist,
                                         onRefresh = controller::refreshAccount, onDaily = ::openDaily,
                                         onRecent = { detail = MusicPage.Recent }, listState = libraryListState,
-                                        onCreatePlaylist = { panel = LibraryPanel.Name() })
+                                        onCreatePlaylist = { panel = LibraryPanel.Name() },
+                                        onPersonaPlaylist = { controller.playPersonaPlaylist(it); showPlayer = true })
                                     MusicPage.Ranking, MusicPage.Recent -> ListeningScreen(page == MusicPage.Ranking, state, controller,
                                         onLogin = { showLogin = true }, onTrackDetails = ::openTrackDetails,
                                         onArtistDetails = ::openArtistDetails)
@@ -357,24 +522,82 @@ fun MusicApp(controller: MusicController) {
                 exit = fadeOut(tween(140)) + androidx.compose.animation.slideOutVertically(tween(180)) { it / 18 },
             ) {
                 PlayerScreen(state, controller, lyricsVisible = playerLyricsVisible,
+                    lyricFontSizeSp = settings.lyricFontSizeSp,
+                    listeningChatFontSizeSp = settings.listeningChatFontSizeSp,
+                    listeningChatBubbleScale = settings.listeningChatBubbleScale,
                     onLyricsVisibleChange = { playerLyricsVisible = it },
                     onClose = { showPlayer = false }, onLogin = { showLogin = true },
                     onAddToPlaylist = { song -> panel = LibraryPanel.Add(song) },
                     onTrackDetails = { song -> showPlayer = false; openSongAlbum(song) },
                     onArtistDetails = { artist -> showPlayer = false; openArtistDetails(artist) },
+                    listeningChatRoomId = listeningInvitation?.id
+                        ?.takeIf { chatDestination == "KOISURU_MUSIC" && roomSnapshot?.status == MusicRoomStatus.ACCEPTED },
                     listeningTogether = ListeningTogetherState(
-                        currentAvatar = state.account?.avatarUrl,
-                        partnerAvatar = null,
+                        currentAvatar = if (chatAvatarSource == "MUSIC_PLATFORM") {
+                            state.account?.avatarUrl
+                        } else {
+                            togetherStore.userAvatar()
+                        },
+                        partnerAvatar = listeningInvitation?.takeIf { roomSnapshot?.status == MusicRoomStatus.ACCEPTED }
+                            ?.let { togetherStore.companionAvatar(it.companionId) },
                         playing = state.playWhenReady || state.playing,
                         accentColor = Color.White,
-                        connected = listeningTogetherConnected,
+                        connected = listeningInvitation != null && roomSnapshot?.isClosed != true,
+                        partnerName = listeningInvitation?.companionName,
+                        partnerJoined = roomSnapshot?.status == MusicRoomStatus.ACCEPTED,
+                        statusText = roomSnapshot?.label ?: "等待角色同意",
                     ),
                     onToggleListeningTogether = {
-                        listeningTogetherConnected = !listeningTogetherConnected
+                        if (listeningInvitation == null) inviteContact() else togetherOptionsOpen = true
                     })
             }
             LibraryOverlay(panel, state, controller, onPanel = { panel = it },
                 onLogin = { showLogin = true }, onDetails = ::openItem)
+        }
+        if (togetherOptionsOpen && listeningInvitation != null) {
+            ListeningTogetherDialog(
+                companionName = listeningInvitation?.companionName.orEmpty(),
+                companionAvatar = listeningInvitation?.let { togetherStore.companionAvatar(it.companionId) },
+                room = roomSnapshot,
+                interactionError = listeningError,
+                onRetry = {
+                    val invitation = listeningInvitation
+                    if (invitation != null) invitationScope.launch {
+                        try {
+                            roomSnapshot = withContext(Dispatchers.IO) {
+                                MusicInvitationClient.roomAction(context, invitation.id, "retry")
+                            }
+                            roomObservationAttempt++
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            Toast.makeText(context, "无法重新判断邀请，请打开 Koisuru 后重试", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                },
+                onInvite = { togetherOptionsOpen = false; inviteContact() },
+                onEnd = {
+                    val invitation = listeningInvitation
+                    togetherOptionsOpen = false
+                    if (invitation != null) invitationScope.launch {
+                        try {
+                            withContext(Dispatchers.IO) {
+                                MusicInvitationClient.roomAction(context, invitation.id, "end")
+                                togetherStore.clearIfMatches(invitation.id)
+                            }
+                            if (listeningInvitation?.id == invitation.id) {
+                                listeningInvitation = null
+                                roomSnapshot = null
+                            }
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            Toast.makeText(context, "一起听状态保存失败，请重试", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                },
+                onDismiss = { togetherOptionsOpen = false },
+            )
         }
         if (showSettingsGuide && !settingsOpen && !showPlayer && !showLogin && !showAccount && !showPlatforms) {
             SettingsOnboardingOverlay(brandBounds) { openSettings() }
@@ -389,7 +612,18 @@ fun MusicApp(controller: MusicController) {
             onToken = { token -> controller.login(token); showLogin = false }, onDismiss = { showLogin = false })
         if (showLogin && state.platform == MusicPlatform.KUGOU) KugouLoginDialog(repository = controller.kugouRepository,
             loading = state.accountLoading, error = state.error,
-            onToken = { token -> controller.login(token); showLogin = false }, onDismiss = { showLogin = false })
+            onToken = { token ->
+                if (conceptPlaybackAuthorization) {
+                    if (controller.authorizeKugouPlayback(token)) {
+                        showLogin = false
+                        conceptPlaybackAuthorization = false
+                    }
+                } else {
+                    controller.login(token)
+                    showLogin = false
+                }
+            }, onDismiss = { showLogin = false; conceptPlaybackAuthorization = false },
+            conceptPlayback = conceptPlaybackAuthorization)
         if (showPlatforms) AlertDialog(onDismissRequest = { showPlatforms = false },
             title = { Text("音乐平台") }, text = { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 listOf(MusicPlatform.NETEASE, MusicPlatform.QQ, MusicPlatform.QISHUI, MusicPlatform.KUGOU).forEach { platform ->
@@ -412,7 +646,17 @@ fun MusicApp(controller: MusicController) {
             } }, confirmButton = { TextButton(onClick = { showPlatforms = false }) { Text("完成") } })
         if (showAccount) AlertDialog(onDismissRequest = { showAccount = false },
             title = { Text(state.account?.nickname.orEmpty()) },
-            text = { Text("退出后清除本机 ${state.platform.displayName} 登录状态，并停止播放。") },
+            text = { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (state.platform == MusicPlatform.KUGOU) {
+                    TextButton(onClick = {
+                        controller.clearError()
+                        showAccount = false
+                        conceptPlaybackAuthorization = true
+                        showLogin = true
+                    }) { Text("概念版会员授权") }
+                }
+                Text("退出后清除本机 ${state.platform.displayName} 登录状态，并停止播放。")
+            } },
             confirmButton = { TextButton(onClick = {
                 clearMusicWebLoginCookies()
                 itemStack.clear()
@@ -519,9 +763,9 @@ private fun MiniPlaybackBar(state: MusicState, track: Track, onOpen: () -> Unit,
 }
 
 @Composable
-private fun MyMusicScreen(state: MusicState, onLogin: () -> Unit, onPlaylist: (Playlist) -> Unit,
+private fun MyMusicScreen(state: MusicState, personaPlaylists: List<PersonaLocalPlaylist>, onLogin: () -> Unit, onPlaylist: (Playlist) -> Unit,
     onRefresh: () -> Unit, onDaily: () -> Unit, onRecent: () -> Unit, listState: LazyListState,
-    onCreatePlaylist: () -> Unit) {
+    onCreatePlaylist: () -> Unit, onPersonaPlaylist: (PersonaLocalPlaylist) -> Unit) {
     LazyColumn(Modifier.fillMaxSize(), state = listState,
         contentPadding = PaddingValues(start = 24.dp, end = 24.dp, top = 8.dp, bottom = 164.dp),
         verticalArrangement = Arrangement.spacedBy(22.dp)) {
@@ -561,6 +805,25 @@ private fun MyMusicScreen(state: MusicState, onLogin: () -> Unit, onPlaylist: (P
                     Icon(Icons.Rounded.AddCircleOutline, "创建歌单", tint = MusicAccent)
                 }
                 if (state.accountLoading) CircularProgressIndicator(Modifier.size(19.dp), strokeWidth = 2.dp)
+            }
+        }
+        if (personaPlaylists.isNotEmpty()) {
+            item {
+                Text("角色本地歌单", color = MusicInk, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                Text("由角色喜欢的歌曲自动整理，只保存在此设备。", color = MusicMuted, fontSize = 11.sp)
+            }
+            itemsIndexed(personaPlaylists, key = { _, playlist -> "persona-playlist-${playlist.ownerKey}-${playlist.name}" }) { _, playlist ->
+                val cover = playlist.tracks.firstOrNull()?.coverUrl
+                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).clickable { onPersonaPlaylist(playlist) }
+                    .padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                    MusicArtwork(cover, Modifier.size(66.dp), 18)
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(playlist.name, color = MusicInk, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                        Text("${playlist.tracks.size} 首 · 本地角色歌单", color = MusicMuted, fontSize = 11.sp)
+                    }
+                    Icon(Icons.Rounded.PlayArrow, "播放角色歌单", tint = MusicAccent)
+                }
             }
         }
         if (state.playlists.isEmpty()) item {

@@ -75,6 +75,37 @@ internal fun SettingsScreen(
                 onChange(settings.copy(darkMode = it))
             }
         }
+        SettingsGroup("显示") {
+            AppDpiSetting(settings.appDpiScale) { scale ->
+                onChange(settings.copy(appDpiScale = scale))
+            }
+            SettingsDivider()
+            LyricFontSetting(settings.lyricFontSizeSp) { size ->
+                onChange(settings.copy(lyricFontSizeSp = size))
+            }
+        }
+        SettingsGroup("播放行为") {
+            SwitchRow(
+                "与其他应用同时播放",
+                Icons.Rounded.GraphicEq,
+                settings.allowOtherAppsAudio,
+                "其他应用播放声音时，Koisuru Music 继续播放",
+            ) { enabled ->
+                onChange(settings.copy(allowOtherAppsAudio = enabled))
+            }
+            SettingsDivider()
+            SwitchRow(
+                "无缝播放",
+                Icons.Rounded.SkipNext,
+                settings.gaplessPlayback,
+                "提前准备下一首，在曲目结束时直接衔接",
+            ) { enabled ->
+                onChange(settings.copy(gaplessPlayback = enabled))
+            }
+        }
+        SettingsGroup("一起听聊天") {
+            ListeningChatAppearance(settings, onChange)
+        }
         SettingsGroup("强调色") {
             SwitchRow("跟随壁纸取色", Icons.Rounded.Palette, settings.followWallpaper, source.label) {
                 onChange(settings.copy(followWallpaper = it))
@@ -87,6 +118,159 @@ internal fun SettingsScreen(
         }
         SettingsGroup("状态栏歌词") {
             NotificationSettings(settings, track, onChange)
+        }
+    }
+}
+
+@Composable
+private fun ListeningChatAppearance(settings: MusicSettings, onChange: (MusicSettings) -> Unit) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("消息字体大小", color = MusicInk, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                Text("调整聊天消息和场景文字", color = MusicMuted, fontSize = 12.sp)
+            }
+            Text("${settings.listeningChatFontSizeSp.roundToInt()} sp", color = MusicAccent,
+                fontSize = 14.sp, fontWeight = FontWeight.Bold)
+            TextButton(
+                onClick = { onChange(settings.copy(listeningChatFontSizeSp = 15f)) },
+                enabled = settings.listeningChatFontSizeSp != 15f,
+            ) {
+                Text("重置", color = if (settings.listeningChatFontSizeSp == 15f) MusicMuted else MusicAccent,
+                    fontSize = 12.sp)
+            }
+        }
+        Slider(
+            value = settings.listeningChatFontSizeSp,
+            onValueChange = { onChange(settings.copy(listeningChatFontSizeSp = it.roundToInt().toFloat())) },
+            valueRange = 12f..22f,
+            steps = 9,
+            modifier = Modifier.fillMaxWidth().semantics { contentDescription = "一起听消息字体大小" },
+        )
+        SettingsDivider()
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("气泡大小", color = MusicInk, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                Text("调整气泡留白和圆角", color = MusicMuted, fontSize = 12.sp)
+            }
+            Text("${(settings.listeningChatBubbleScale * 100).roundToInt()}%", color = MusicAccent,
+                fontSize = 14.sp, fontWeight = FontWeight.Bold)
+            TextButton(
+                onClick = { onChange(settings.copy(listeningChatBubbleScale = 1f)) },
+                enabled = settings.listeningChatBubbleScale != 1f,
+            ) {
+                Text("重置", color = if (settings.listeningChatBubbleScale == 1f) MusicMuted else MusicAccent,
+                    fontSize = 12.sp)
+            }
+        }
+        Slider(
+            value = settings.listeningChatBubbleScale,
+            onValueChange = { onChange(settings.copy(listeningChatBubbleScale = (it * 20).roundToInt() / 20f)) },
+            valueRange = 0.8f..1.3f,
+            steps = 9,
+            modifier = Modifier.fillMaxWidth().semantics { contentDescription = "一起听气泡大小" },
+        )
+        Column(
+            Modifier.fillMaxWidth().padding(top = 10.dp)
+                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = .52f), RoundedCornerShape(20.dp))
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                "这段副歌的情绪一下就起来了。",
+                Modifier.align(Alignment.Start)
+                    .background(Color.White.copy(alpha = .045f), RoundedCornerShape(20.dp * settings.listeningChatBubbleScale))
+                    .border(1.dp, Color.White.copy(alpha = .12f), RoundedCornerShape(20.dp * settings.listeningChatBubbleScale))
+                    .padding(
+                        horizontal = 15.dp * settings.listeningChatBubbleScale,
+                        vertical = 11.dp * settings.listeningChatBubbleScale,
+                    ),
+                color = MusicInk,
+                fontSize = settings.listeningChatFontSizeSp.sp,
+                lineHeight = (settings.listeningChatFontSizeSp * 22f / 15f).sp,
+                fontWeight = FontWeight.Medium,
+            )
+            Text("设置会同步应用到聊天消息。", color = MusicMuted, fontSize = 11.sp,
+                modifier = Modifier.align(Alignment.End))
+        }
+    }
+}
+
+@Composable
+private fun AppDpiSetting(scale: Float, onChange: (Float) -> Unit) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("全局 DPI", color = MusicInk, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                Text("调整 Koisuru Music 内所有页面的界面密度", color = MusicMuted, fontSize = 12.sp)
+            }
+            Text("${(scale * 100).roundToInt()}%", color = MusicAccent, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+            TextButton(onClick = { onChange(1f) }, enabled = scale != 1f) {
+                Text("重置", color = if (scale == 1f) MusicMuted else MusicAccent, fontSize = 12.sp)
+            }
+        }
+        Slider(
+            value = scale,
+            onValueChange = { onChange((it * 20).roundToInt() / 20f) },
+            valueRange = 0.8f..1.3f,
+            steps = 9,
+            modifier = Modifier.fillMaxWidth().semantics { contentDescription = "全局 DPI" },
+        )
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text("紧凑", color = MusicMuted, fontSize = 11.sp)
+            Text("默认", color = MusicMuted, fontSize = 11.sp)
+            Text("宽松", color = MusicMuted, fontSize = 11.sp)
+        }
+        Row(
+            Modifier.fillMaxWidth().padding(top = 12.dp)
+                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = .52f), RoundedCornerShape(20.dp))
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(11.dp),
+        ) {
+            Box(Modifier.size(40.dp).background(MusicAccent.copy(alpha = .2f), RoundedCornerShape(12.dp)),
+                contentAlignment = Alignment.Center) {
+                Icon(Icons.Rounded.MusicNote, null, tint = MusicAccent)
+            }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text("歌曲标题预览", color = MusicInk, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                Text("歌手名称 · 播放页面", color = MusicMuted, fontSize = 11.sp)
+            }
+            Icon(Icons.Rounded.PlayArrow, null, Modifier.size(22.dp), tint = MusicAccent)
+        }
+    }
+}
+
+@Composable
+private fun LyricFontSetting(sizeSp: Float, onChange: (Float) -> Unit) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("歌词页字体大小", color = MusicInk, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                Text("同步预览歌词原文与翻译", color = MusicMuted, fontSize = 12.sp)
+            }
+            Text("${sizeSp.roundToInt()} sp", color = MusicAccent, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+            TextButton(onClick = { onChange(31f) }, enabled = sizeSp != 31f) {
+                Text("重置", color = if (sizeSp == 31f) MusicMuted else MusicAccent, fontSize = 12.sp)
+            }
+        }
+        Slider(
+            value = sizeSp,
+            onValueChange = { onChange(it.roundToInt().toFloat()) },
+            valueRange = 20f..44f,
+            steps = 23,
+            modifier = Modifier.fillMaxWidth().semantics { contentDescription = "歌词页字体大小" },
+        )
+        Column(
+            Modifier.fillMaxWidth().padding(top = 12.dp)
+                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = .52f), RoundedCornerShape(20.dp))
+                .padding(horizontal = 16.dp, vertical = 15.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text("让音乐停在这一刻", color = MusicInk, fontSize = sizeSp.sp,
+                lineHeight = (sizeSp * 1.32f).sp, fontWeight = FontWeight.Bold)
+            Text("Let the music stay here", color = MusicMuted, fontSize = (sizeSp * 15f / 31f).sp,
+                lineHeight = (sizeSp * 23f / 31f).sp, fontWeight = FontWeight.Medium)
         }
     }
 }

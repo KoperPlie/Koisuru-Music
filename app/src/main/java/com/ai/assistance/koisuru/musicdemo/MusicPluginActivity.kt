@@ -47,7 +47,15 @@ class MusicPluginActivity : ComponentActivity() {
         navigationSession = session
         MusicPluginNavigation.register(this, session)
         val controller = MusicController.get(this)
-        setContent { MusicApp(controller) }
+        val invitation = intent.getStringExtra(MusicInvitationContract.EXTRA_INVITATION)?.let { payload ->
+            try {
+                MusicInvitationJsonCodec.decode(payload).takeIf { it.companionId.isNotBlank() }
+            } catch (_: Exception) {
+                Toast.makeText(this, "邀请中的歌曲信息无效", Toast.LENGTH_SHORT).show()
+                null
+            }
+        }
+        setContent { MusicApp(controller, initialInvitation = invitation) }
     }
 
     override fun onNewIntent(intent: Intent) {

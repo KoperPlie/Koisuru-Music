@@ -317,9 +317,10 @@ internal fun KugouLoginDialog(
     error: String?,
     onToken: (String) -> Unit,
     onDismiss: () -> Unit,
+    conceptPlayback: Boolean = false,
 ) {
     var session by remember { mutableStateOf<KugouQrSession?>(null) }
-    var message by remember { mutableStateOf("点击开始后，用酷狗音乐 App 扫码") }
+    var message by remember { mutableStateOf(if (conceptPlayback) "使用当前账号的酷狗概念版扫码授权" else "点击开始后，用酷狗音乐 App 扫码") }
     var working by remember { mutableStateOf(false) }
     var method by remember { mutableIntStateOf(0) }
     var generation by remember { mutableIntStateOf(0) }
@@ -333,10 +334,10 @@ internal fun KugouLoginDialog(
         session = null
         requestJob = scope.launch {
             try {
-                val next = repository.beginQrLogin()
+                val next = repository.beginQrLogin(conceptPlayback)
                 if (generation != currentGeneration || method != 0) return@launch
                 session = next
-                message = "请用酷狗音乐 App 扫描二维码，并在手机上确认"
+                message = if (conceptPlayback) "请用当前账号的酷狗概念版扫描二维码，并确认授权" else "请用酷狗音乐 App 扫描二维码，并在手机上确认"
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { message = e.message ?: "酷狗二维码加载失败" }
             finally { if (generation == currentGeneration) working = false }
@@ -356,10 +357,14 @@ internal fun KugouLoginDialog(
             delay(2_500)
         }
     }
-    ExternalLoginDialog(title = "登录酷狗音乐", subtitle = "同步账号、歌单和听歌记录", message = message, error = error,
+    ExternalLoginDialog(title = if (conceptPlayback) "概念版会员授权" else "登录酷狗音乐",
+        subtitle = if (conceptPlayback) "同步当前账号的高音质播放授权" else "同步账号、歌单和听歌记录", message = message, error = error,
         loading = loading || working, qrUrl = session?.url, qrImageData = session?.imageData,
         onRefresh = ::start, onDismiss = onDismiss, onStart = ::start,
         options = {
+            if (conceptPlayback) {
+                Text("请使用与当前酷狗账号相同的账号扫码，完成后自动重试所选音质。", color = MusicMuted, fontSize = 13.sp)
+            } else {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 listOf("扫码", "手机号", "账号密码").forEachIndexed { index, title ->
                     Box(Modifier.weight(1f).musicGlass(MusicPillShape, raised = method == index)
@@ -374,6 +379,7 @@ internal fun KugouLoginDialog(
                         Text(title, color = if (method == index) MusicAccent else MusicMuted)
                     }
                 }
+            }
             }
         },
         form = if (method == 0) null else ({

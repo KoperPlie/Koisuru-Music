@@ -25,6 +25,9 @@ data class Track(
     /** KuGou's album_audio_id can differ from the resource hash stored in sourceId. */
     val sourceAudioId: String = "",
 ) : MusicItem {
+    fun hasAlbumReference(platform: MusicPlatform): Boolean = albumId.isNotBlank() &&
+        (platform != MusicPlatform.KUGOU || albumId.toLongOrNull()?.let { it > 0 } == true)
+
     fun albumFor(platform: MusicPlatform) = MusicAlbum(
         albumId, album, artists, coverUrl, platform = platform, fromTrackId = id,
     )
@@ -84,6 +87,7 @@ data class Stream(
     val qualityLevel: Quality,
     val trialDurationMs: Long? = null,
     val trialStartMs: Long = 0,
+    val qualityFallbackReason: String? = null,
 )
 
 enum class Quality(val label: String, val platformLevel: String, val rank: Int) {
@@ -129,6 +133,7 @@ enum class Quality(val label: String, val platformLevel: String, val rank: Int) 
     }
 }
 enum class PlayMode { SEQUENTIAL, REPEAT, SHUFFLE }
+enum class TrackChangeDirection { PREVIOUS, NEXT }
 
 data class MusicState(
     val platform: MusicPlatform = MusicPlatform.NETEASE,
@@ -155,6 +160,7 @@ data class MusicState(
     val current: Track? = null,
     val queue: List<Track> = emptyList(),
     val queueIndex: Int = -1,
+    val trackChangeDirection: TrackChangeDirection = TrackChangeDirection.NEXT,
     val playMode: PlayMode = PlayMode.SEQUENTIAL,
     val history: List<Track> = emptyList(),
     val playing: Boolean = false,

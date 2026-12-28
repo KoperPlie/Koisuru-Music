@@ -10,8 +10,12 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.media3.common.PlaybackException
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import com.ai.assistance.koisuru.musicdemo.data.ListeningStore
 import com.ai.assistance.koisuru.musicdemo.data.MusicCacheStore
@@ -20,6 +24,8 @@ import com.ai.assistance.koisuru.musicdemo.data.MusicRepository
 import com.ai.assistance.koisuru.musicdemo.data.QqRepository
 import com.ai.assistance.koisuru.musicdemo.data.QishuiRepository
 import com.ai.assistance.koisuru.musicdemo.data.KugouRepository
+import com.ai.assistance.koisuru.musicdemo.data.PersonaLocalPlaylist
+import com.ai.assistance.koisuru.musicdemo.data.PersonaPlaylistStore
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.*
@@ -29,12 +35,15 @@ import kotlinx.coroutines.flow.asStateFlow
 
 class MusicController private constructor(context: Context) {
     private val app = context.applicationContext
+    private val uiSettings = MusicSettingsStore(app)
     private val neteaseRepository = NeteaseRepository(app)
     internal val qqRepository = QqRepository(app)
     internal val qishuiRepository = QishuiRepository(app)
     internal val kugouRepository = KugouRepository(app)
     private val playbackPreferences = MusicPlaybackPreferencesStore(app)
     private var activePlatform = playbackPreferences.loadPlatform()
+    private val playbackSnapshotStore = MusicPlaybackSnapshotStore(app)
+    private val restoredPlayback = playbackSnapshotStore.load(activePlatform)
     private var repository: MusicRepository = when (activePlatform) {
         MusicPlatform.NETEASE -> neteaseRepository
         MusicPlatform.QQ -> qqRepository
@@ -42,8 +51,21 @@ class MusicController private constructor(context: Context) {
         MusicPlatform.KUGOU -> kugouRepository
     }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val mutable = MutableStateFlow(MusicState(platform = activePlatform, quality = playbackPreferences.loadQuality()))
+    private val mutable = MutableStateFlow(
+        MusicState(
+            platform = activePlatform,
+            quality = restoredPlayback?.quality ?: playbackPreferences.loadQuality(),
+            current = restoredPlayback?.queue?.getOrNull(restoredPlayback.queueIndex),
+            queue = restoredPlayback?.queue.orEmpty(),
+            queueIndex = restoredPlayback?.queueIndex ?: -1,
+            playMode = restoredPlayback?.playMode ?: PlayMode.SEQUENTIAL,
+            positionMs = restoredPlayback?.positionMs ?: 0L,
+            durationMs = restoredPlayback?.queue?.getOrNull(restoredPlayback.queueIndex)?.durationMs ?: 0L,
+        ),
+    )
     val state: StateFlow<MusicState> = mutable.asStateFlow()
+    private val mutableAudioSpectrum = MutableStateFlow(List(10) { .12f })
+    val audioSpectrum: StateFlow<List<Float>> = mutableAudioSpectrum.asStateFlow()
     private var opened = false
     private var session = 0L
     private var playback = 0L
@@ -60,7 +82,24 @@ class MusicController private constructor(context: Context) {
     private var ticker: Job? = null
     private var player: ExoPlayer? = null
     private var desiredPlay = false
+    private var lastSnapshotAt = 0L
+    private var lastSnapshotTrackId = Long.MIN_VALUE
+    private var lastSnapshotPositionMs = -1L
+    private var lastSnapshotWasPlaying: Boolean? = null
     private var sourceQueue: List<Track> = emptyList()
+    private data class PlaybackPlan(val queue: List<Track>, val index: Int) {
+        val track get() = queue[index]
+    }
+    private data class PreparedNext(
+        val plan: PlaybackPlan,
+        val stream: Stream,
+        val mediaId: String,
+    )
+    private var preloadJob: Job? = null
+    private var preloadPlan: PlaybackPlan? = null
+    private var preparedNext: PreparedNext? = null
+    private var activeMediaId = ""
+    private var nextMediaSequence = 0L
     private val listeningStore = ListeningStore(app)
     private val cacheStore = MusicCacheStore(app)
     private val listeningLock = Mutex()
@@ -68,6 +107,13 @@ class MusicController private constructor(context: Context) {
     private var countedPlay = false
     internal val playbackId get() = playback
     val platform: MusicPlatform get() = activePlatform
+    internal val listeningBridge = MusicListeningBridge(app, this)
+    internal val personaPlaylists = PersonaPlaylistStore(app)
+
+    init {
+        sourceQueue = restoredPlayback?.queue.orEmpty()
+        listeningBridge.start(scope)
+    }
 
     fun setPlatform(platform: MusicPlatform) {
         playbackPreferences.savePlatform(platform)
@@ -76,6 +122,7 @@ class MusicController private constructor(context: Context) {
                 refreshAccount()
                 refreshHome()
             }
+            if (state.value.current != null && player == null && playJob == null) resume()
             return
         }
         session++
@@ -88,15 +135,71 @@ class MusicController private constructor(context: Context) {
             MusicPlatform.QISHUI -> qishuiRepository
             MusicPlatform.KUGOU -> kugouRepository
         }
+        playbackSnapshotStore.clear()
         update { MusicState(platform = platform, quality = it.quality) }
         opened = false
         open()
     }
-    private fun update(block: (MusicState)->MusicState) { mutable.value = block(mutable.value) }
+    private fun update(block: (MusicState)->MusicState) {
+        mutable.value = block(mutable.value)
+        persistPlaybackSnapshot()
+    }
+
+    private fun persistPlaybackSnapshot(force: Boolean = false) {
+        val snapshot = state.value
+        val current = snapshot.current
+        if (current == null) {
+            playbackSnapshotStore.clear()
+            lastSnapshotTrackId = Long.MIN_VALUE
+            lastSnapshotPositionMs = -1L
+            lastSnapshotWasPlaying = null
+            return
+        }
+
+        val now = android.os.SystemClock.elapsedRealtime()
+        val position = if (player?.currentMediaItem?.mediaId == activeMediaId) {
+            player?.currentPosition?.coerceAtLeast(0L) ?: snapshot.positionMs
+        } else snapshot.positionMs
+        val playing = snapshot.playWhenReady || snapshot.playing || snapshot.buffering
+        val trackChanged = current.id != lastSnapshotTrackId
+        val playbackIntentChanged = lastSnapshotWasPlaying != playing
+        val positionAdvanced = kotlin.math.abs(position - lastSnapshotPositionMs) >= 2_000L
+        if (!force && !trackChanged && !playbackIntentChanged &&
+            (!playing || !positionAdvanced || now - lastSnapshotAt < 1_500L)
+        ) return
+
+        playbackSnapshotStore.save(
+            MusicPlaybackSnapshot(
+                platform = snapshot.platform,
+                queue = snapshot.queue,
+                queueIndex = snapshot.queueIndex,
+                positionMs = position,
+                quality = snapshot.quality,
+                playMode = snapshot.playMode,
+            ),
+        )
+        lastSnapshotAt = now
+        lastSnapshotTrackId = current.id
+        lastSnapshotPositionMs = position
+        lastSnapshotWasPlaying = playing
+    }
 
     fun open() {
         if (opened) return
         opened = true
+        val saved = restoredPlayback
+        if (saved != null && state.value.current != null) {
+            sourceQueue = saved.queue
+            opened = true
+            start(
+                queue = saved.queue,
+                index = saved.queueIndex,
+                mode = saved.playMode,
+                position = saved.positionMs,
+                autoplay = false,
+                samePlay = true,
+            )
+        }
         refreshHome()
         if (repository.hasSession) {
             // Show the last cached account/lists immediately, then always refresh
@@ -593,7 +696,7 @@ class MusicController private constructor(context: Context) {
             is MusicArtist -> {
                 if (item.platform != platform) throw CancellationException("音乐平台已切换")
                 val artist = if (item.sourceId.isNotBlank()) item else {
-                    provider.searchArtists(item.name).singleOrNull { it.name.trim().equals(item.name, ignoreCase = true) }
+                    provider.searchArtists(item.name).firstOrNull { it.name.trim().equals(item.name, ignoreCase = true) }
                         ?: throw IllegalStateException("无法确定歌手，请在搜索中选择歌手")
                 }
                 provider.artistDetails(artist)
@@ -606,6 +709,123 @@ class MusicController private constructor(context: Context) {
         }
         if (generation != session) throw CancellationException("账号已切换")
         return result
+    }
+
+    internal suspend fun requestedListeningTrack(
+        title: String,
+        artist: String,
+        candidateKey: String = "",
+        blockedArtists: List<String> = emptyList(),
+        preferOriginal: Boolean = true,
+        allowLowQualityVersions: Boolean = false,
+        avoidTrackKeys: Set<String> = emptySet(),
+        allowAvoidedMatch: Boolean = false,
+    ): Track? {
+        val generation = session
+        val provider = repository
+        val knownTracks = (state.value.queue + state.value.playlistTracks + state.value.dailyTracks +
+            state.value.history + state.value.results)
+            .filterNot { MusicListeningPlayerPolicy.hasBlockedArtist(it, blockedArtists) }
+            .distinctBy { it.id }
+        suspend fun search(query: String): List<Track> = try {
+            withTimeout(12_000L) { provider.search(query.take(400)) }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            emptyList()
+        }
+        val queries = buildList {
+            add(listOf(title, artist).filter(String::isNotBlank).joinToString(" "))
+            if (artist.isNotBlank()) add(title)
+        }.filter(String::isNotBlank).distinct()
+        for (query in queries) {
+            val results = search(query).filterNot { MusicListeningPlayerPolicy.hasBlockedArtist(it, blockedArtists) }
+            if (candidateKey.isNotBlank()) {
+                results.firstOrNull { MusicListeningPlayerPolicy.trackKeys(it).contains(candidateKey) }
+                    ?.let { track ->
+                        if (allowLowQualityVersions || !MusicListeningPlayerPolicy.isLowQualityVariant(track)) {
+                            check(generation == session && provider === repository) { "音乐账号或音源已切换，请重试" }
+                            return track
+                        }
+                    }
+            }
+            MusicListeningPlayerPolicy.requestedTrack(
+                title, artist, results, preferOriginal, allowLowQualityVersions,
+                avoidKeys = if (allowAvoidedMatch) emptySet() else avoidTrackKeys,
+            )?.let { track ->
+                check(generation == session && provider === repository) { "音乐账号或音源已切换，请重试" }
+                return track
+            }
+            if (artist.isNotBlank()) {
+                MusicListeningPlayerPolicy.requestedTrack(
+                    title, "", results, preferOriginal, allowLowQualityVersions,
+                    avoidKeys = if (allowAvoidedMatch) emptySet() else avoidTrackKeys,
+                )?.let { track ->
+                    check(generation == session && provider === repository) { "音乐账号或音源已切换，请重试" }
+                    return track
+                }
+            }
+        }
+        check(generation == session && provider === repository) { "音乐账号或音源已切换，请重试" }
+        val filteredKeys = if (allowAvoidedMatch) emptySet() else avoidTrackKeys
+        if (candidateKey.isNotBlank()) {
+            knownTracks.firstOrNull { MusicListeningPlayerPolicy.trackKeys(it).contains(candidateKey) }
+                ?.let { track ->
+                    if (allowLowQualityVersions || !MusicListeningPlayerPolicy.isLowQualityVariant(track)) return track
+                }
+        }
+        return MusicListeningPlayerPolicy.requestedTrack(
+            title, artist, knownTracks, preferOriginal, allowLowQualityVersions, filteredKeys,
+        ) ?: if (artist.isNotBlank()) MusicListeningPlayerPolicy.requestedTrack(
+            title, "", knownTracks, preferOriginal, allowLowQualityVersions, filteredKeys,
+        ) else null
+    }
+
+    internal suspend fun searchListeningCandidates(query: String, limit: Int): List<Track> {
+        val generation = session
+        val provider = repository
+        val tracks = withTimeout(12_000L) { provider.search(query.take(400), 0) }
+            .distinctBy { MusicListeningPlayerPolicy.canonicalKey(it) }
+            .take(limit.coerceIn(1, MusicCatalogContract.MAX_RESULTS))
+        check(generation == session && provider === repository) { "音乐账号或音源已切换，请重试" }
+        return tracks
+    }
+
+    internal suspend fun addListeningTrackToAccountPlaylist(track: Track, name: String): String {
+        val account = state.value.account ?: error("请先登录当前音乐平台，才能同步角色歌单")
+        val generation = session
+        val provider = repository
+        val playlistName = name.trim().ifBlank { "角色喜欢的歌" }.take(80)
+        provider.restoreTrack(track)
+        var playlist = state.value.playlists.firstOrNull {
+            !it.isFavorites && it.name == playlistName && it.canAdd(account)
+        }
+        if (playlist == null) {
+            playlist = provider.playlists(account.id).firstOrNull {
+                !it.isFavorites && it.name == playlistName && it.canAdd(account)
+            }
+        }
+        if (playlist == null) playlist = provider.createPlaylist(playlistName, false)
+        val target = requireNotNull(playlist)
+        val existing = runCatching { provider.playlistTracks(target.id) }.getOrDefault(emptyList())
+        if (existing.any { it.id == track.id && it.sourceId == track.sourceId && it.sourceAudioId == track.sourceAudioId }) {
+            return "《${track.title}》已经在角色歌单「$playlistName」中"
+        }
+        provider.addTrack(target.id, track.id)
+        check(generation == session && account.id == state.value.account?.id) { "音乐账号已切换，请稍后重试" }
+        update { old ->
+            val updated = old.playlists.map { item ->
+                if (item.id == target.id) item.copy(trackCount = (item.trackCount + 1).coerceAtLeast(1)) else item
+            }.let { items -> if (items.any { it.id == target.id }) items else items + target }
+            old.copy(playlists = updated)
+        }
+        persistStateCache(account.id)
+        return "已将《${track.title}》加入角色歌单「$playlistName」"
+    }
+
+    internal fun playPersonaPlaylist(playlist: PersonaLocalPlaylist) {
+        if (playlist.tracks.isEmpty()) return
+        playSequential(playlist.tracks)
     }
 
     fun playNext(track: Track) {
@@ -627,6 +847,7 @@ class MusicController private constructor(context: Context) {
         val order = insertAfterCurrent(s.queue)
         sourceQueue = if (s.playMode == PlayMode.SHUFFLE) insertAfterCurrent(sourceQueue) else order
         update { it.copy(queue = order, queueIndex = order.indexOfFirst { song -> song.id == current.id }) }
+        player?.let { prepareUpcoming(it, playback) }
         Toast.makeText(app, "下一首播放《${track.title}》", Toast.LENGTH_SHORT).show()
     }
 
@@ -661,12 +882,15 @@ class MusicController private constructor(context: Context) {
         if (s.playMode == mode) return
         val order = if (mode == PlayMode.SHUFFLE) shuffledFrom(track) else sourceQueue
         val index = order.indexOfFirst { it.id == track.id }
-        if (index >= 0) update { it.copy(playMode = mode, queue = order, queueIndex = index) }
+        if (index >= 0) {
+            update { it.copy(playMode = mode, queue = order, queueIndex = index) }
+            player?.let { prepareUpcoming(it, playback) }
+        }
     }
 
-    fun playAt(index: Int) {
+    fun playAt(index: Int, direction: TrackChangeDirection = TrackChangeDirection.NEXT) {
         val s = state.value
-        if (index in s.queue.indices) start(s.queue, index)
+        if (index in s.queue.indices) start(s.queue, index, direction = direction)
     }
 
     fun playHistory(track: Track) {
@@ -709,18 +933,24 @@ class MusicController private constructor(context: Context) {
     private fun invalidate() {
         playback++
         playJob?.cancel(); lyricJob?.cancel(); ticker?.cancel()
+        preloadJob?.cancel()
+        preloadJob = null
+        preloadPlan = null
+        preparedNext = null
+        activeMediaId = ""
         val previous = player
         player = null
         previous?.release()
     }
     private fun restartStream(position: Long, autoplay: Boolean) {
         val s = state.value
-        start(s.queue, s.queueIndex, s.playMode, position, autoplay, samePlay = true)
+        start(s.queue, s.queueIndex, s.playMode, position, autoplay, samePlay = true, direction = s.trackChangeDirection)
     }
 
     private fun start(
         queue: List<Track>, index: Int, mode: PlayMode = state.value.playMode,
         position: Long = 0, autoplay: Boolean = true, samePlay: Boolean = false,
+        direction: TrackChangeDirection = TrackChangeDirection.NEXT,
     ) {
         val track = queue.getOrNull(index) ?: return
         val keepLyrics = state.value.current?.id == track.id && state.value.lyrics.isNotEmpty()
@@ -729,7 +959,10 @@ class MusicController private constructor(context: Context) {
         val request = playback
         if (!samePlay) countedPlay = false
         desiredPlay = autoplay
+        val mediaId = newMediaId(request, index, track)
+        activeMediaId = mediaId
         update { it.copy(current = track, queue = queue, queueIndex = index, playMode = mode, positionMs = position, durationMs = track.durationMs,
+            trackChangeDirection = direction,
             lyrics = if (keepLyrics) it.lyrics else emptyList(), lyricsLoading = !keepLyrics, lyricsError = null,
             playing = false, playWhenReady = autoplay, buffering = true,
             actualQuality = "", availableQualities = knownQualities, qualityOptionsLoading = false,
@@ -753,16 +986,14 @@ class MusicController private constructor(context: Context) {
                     ?: if (activePlatform == MusicPlatform.KUGOU) listOf(stream.qualityLevel) else Quality.supportedThrough(stream.qualityLevel)
                 update { it.copy(quality = stream.qualityLevel, availableQualities = supported,
                     actualQuality = stream.quality, trialDurationMs = stream.trialDurationMs, trialStartMs = stream.trialStartMs,
-                    durationMs = availableDuration, positionMs = pendingSeek) }
-                val tags = MediaMetadata.Builder().setTitle(track.title).setArtist(track.artists)
-                    .setAlbumTitle(track.album)
-                    .apply {
-                        if (track.coverUrl.isNotBlank()) setArtworkUri(android.net.Uri.parse(track.coverUrl))
-                    }.build()
-                p.setMediaItem(MediaItem.Builder().setMediaId(track.id.toString()).setUri(stream.url)
-                    .setMediaMetadata(tags).build(), pendingSeek)
+                    durationMs = availableDuration, positionMs = pendingSeek,
+                    error = stream.qualityFallbackReason?.takeIf { samePlay }?.let { reason ->
+                        "$reason，已使用${stream.quality}播放"
+                    }) }
+                p.setMediaItem(createMediaItem(track, stream, mediaId), pendingSeek)
                 p.prepare()
                 p.playWhenReady = desiredPlay
+                prepareUpcoming(p, request)
                 // Old history rows and some playlist entries predate cover enrichment.
                 // Keep playback independent of this request and cancel it on track changes.
                 if (track.coverUrl.isBlank()) launch {
@@ -785,6 +1016,178 @@ class MusicController private constructor(context: Context) {
             catch (e: Exception) { if (request == playback) fail(request, e.message ?: "播放失败") }
         }
     }
+
+    private fun createMediaItem(track: Track, stream: Stream, mediaId: String): MediaItem {
+        val metadata = MediaMetadata.Builder()
+            .setTitle(track.title)
+            .setArtist(track.artists)
+            .setAlbumTitle(track.album)
+            .apply {
+                if (track.coverUrl.isNotBlank()) setArtworkUri(android.net.Uri.parse(track.coverUrl))
+            }
+            .build()
+        return MediaItem.Builder()
+            .setMediaId(mediaId)
+            .setUri(stream.url)
+            .setMediaMetadata(metadata)
+            .build()
+    }
+
+    private fun newMediaId(request: Long, index: Int, track: Track): String =
+        "$request:${++nextMediaSequence}:$index:${track.id}"
+
+    private fun upcomingPlaybackPlan(snapshot: MusicState): PlaybackPlan? {
+        if (snapshot.current == null || snapshot.queueIndex !in snapshot.queue.indices) return null
+        if (snapshot.queueIndex < snapshot.queue.lastIndex) {
+            return PlaybackPlan(snapshot.queue, snapshot.queueIndex + 1)
+        }
+        return when (snapshot.playMode) {
+            PlayMode.SEQUENTIAL -> null
+            PlayMode.REPEAT -> PlaybackPlan(snapshot.queue, 0)
+            PlayMode.SHUFFLE -> {
+                val nextRound = sourceQueue.shuffled().toMutableList()
+                if (nextRound.isEmpty()) return null
+                if (nextRound.first().id == snapshot.current.id && nextRound.size > 1) {
+                    java.util.Collections.swap(nextRound, 0, nextRound.lastIndex)
+                }
+                PlaybackPlan(nextRound, 0)
+            }
+        }
+    }
+
+    private fun prepareUpcoming(p: ExoPlayer, request: Long) {
+        cancelUpcoming(p)
+        val plan = upcomingPlaybackPlan(state.value) ?: return
+        preloadPlan = plan
+        if (!uiSettings.load().gaplessPlayback) return
+
+        val expectedCurrentId = state.value.current?.id ?: return
+        val provider = repository
+        val preferredQuality = state.value.quality
+        preloadJob = scope.launch {
+            try {
+                provider.restoreTrack(plan.track)
+                val stream = provider.stream(plan.track.id, preferredQuality)
+                ensureActive()
+                if (player !== p || request != playback || provider !== repository ||
+                    state.value.current?.id != expectedCurrentId || preloadPlan != plan ||
+                    !uiSettings.load().gaplessPlayback
+                ) return@launch
+
+                val currentIndex = p.currentMediaItemIndex
+                val insertIndex = currentIndex + 1
+                if (insertIndex < 0 || insertIndex > p.mediaItemCount) return@launch
+                val mediaId = newMediaId(request, plan.index, plan.track)
+                preparedNext = PreparedNext(plan, stream, mediaId)
+                p.addMediaItem(insertIndex, createMediaItem(plan.track, stream, mediaId))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Resolving the next resource is opportunistic. Current playback keeps going.
+            }
+        }
+    }
+
+    private fun cancelUpcoming(p: ExoPlayer? = player) {
+        preloadJob?.cancel()
+        preloadJob = null
+        preloadPlan = null
+        preparedNext = null
+        if (p !== player || p == null) return
+        val removeFrom = p.currentMediaItemIndex + 1
+        if (removeFrom in 0 until p.mediaItemCount) {
+            p.removeMediaItems(removeFrom, p.mediaItemCount)
+        }
+    }
+
+    private fun handleMediaItemTransition(p: ExoPlayer, request: Long, mediaItem: MediaItem?) {
+        if (player !== p || request != playback) return
+        val prepared = preparedNext ?: return
+        if (mediaItem?.mediaId != prepared.mediaId) return
+
+        preloadJob?.cancel()
+        preloadJob = null
+        preparedNext = null
+        preloadPlan = null
+        activeMediaId = prepared.mediaId
+        if (p.currentMediaItemIndex > 0) p.removeMediaItems(0, p.currentMediaItemIndex)
+
+        val track = prepared.plan.track
+        val stream = prepared.stream
+        val duration = stream.trialDurationMs ?: track.durationMs
+        val cachedQualities = qualityOptionCache[
+            Triple(activePlatform, state.value.account?.id ?: 0L, track.id)
+        ]
+        val supportedQualities = cachedQualities
+            ?: track.maxQuality?.let(Quality::supportedThrough)
+                ?.takeIf { stream.qualityLevel in it }
+            ?: if (activePlatform == MusicPlatform.KUGOU) listOf(stream.qualityLevel)
+            else Quality.supportedThrough(stream.qualityLevel)
+
+        countedPlay = false
+        listeningBridge.trackChanged()
+        lyricJob?.cancel()
+        update {
+            it.copy(
+                current = track,
+                queue = prepared.plan.queue,
+                queueIndex = prepared.plan.index,
+                trackChangeDirection = TrackChangeDirection.NEXT,
+                positionMs = p.currentPosition.coerceAtLeast(0L),
+                durationMs = duration,
+                lyrics = emptyList(),
+                lyricsLoading = true,
+                lyricsError = null,
+                playing = p.isPlaying,
+                playWhenReady = p.playWhenReady,
+                buffering = p.playbackState == Player.STATE_BUFFERING,
+                quality = stream.qualityLevel,
+                availableQualities = supportedQualities,
+                qualityOptionsLoading = false,
+                actualQuality = stream.quality,
+                trialDurationMs = stream.trialDurationMs,
+                trialStartMs = stream.trialStartMs,
+                error = stream.qualityFallbackReason,
+            )
+        }
+        if (p.isPlaying) recordCurrentTrack(track)
+
+        val lyricsProvider = repository
+        lyricJob = scope.launch {
+            try {
+                val lines = lyricsProvider.lyrics(track.id)
+                ensureActive()
+                if (player === p && request == playback && state.value.current?.id == track.id) {
+                    update { it.copy(lyrics = lines, lyricsLoading = false) }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (player === p && request == playback && state.value.current?.id == track.id) {
+                    update { it.copy(lyricsLoading = false, lyricsError = error.message ?: "歌词加载失败") }
+                }
+            }
+        }
+        if (track.coverUrl.isBlank()) {
+            scope.launch {
+                val full = runCatching { repository.resolveArtwork(track) }.getOrNull() ?: return@launch
+                if (player === p && request == playback && state.value.current?.id == track.id && full.coverUrl.isNotBlank()) {
+                    update { it.copy(current = full) }
+                }
+            }
+        }
+        prepareUpcoming(p, request)
+    }
+
+    private fun recordCurrentTrack(track: Track) {
+        if (countedPlay) return
+        countedPlay = true
+        updateListening { owner -> record(owner, track) }
+        val provider = repository
+        scope.launch { runCatching { provider.reportPlayed(track.id) } }
+    }
+
+    @OptIn(UnstableApi::class)
     private fun createPlayer(request: Long): ExoPlayer {
         val http = DefaultHttpDataSource.Factory().setUserAgent("KoisuruMusic/0.1")
             .setConnectTimeoutMs(15000).setReadTimeoutMs(20000)
@@ -797,20 +1200,28 @@ class MusicController private constructor(context: Context) {
                 },
             ))
         val dataSource = androidx.media3.datasource.DefaultDataSource.Factory(app, http)
-        return ExoPlayer.Builder(app)
+        val spectrumProcessor = AudioSpectrumProcessor { spectrum -> mutableAudioSpectrum.value = spectrum }
+        val renderersFactory = object : DefaultRenderersFactory(app) {
+            override fun buildAudioSink(
+                context: Context,
+                enableFloatOutput: Boolean,
+                enableAudioOutputPlaybackParams: Boolean,
+            ): AudioSink = DefaultAudioSink.Builder(context)
+                .setEnableFloatOutput(enableFloatOutput)
+                .setEnableAudioTrackPlaybackParams(enableAudioOutputPlaybackParams)
+                .setAudioProcessors(arrayOf(spectrumProcessor))
+                .build()
+        }
+        return ExoPlayer.Builder(app, renderersFactory)
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSource))
-            .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), true)
+            .setAudioAttributes(audioAttributes(), !uiSettings.load().allowOtherAppsAudio)
             .setHandleAudioBecomingNoisy(true).build().also { p ->
                 player = p
                 p.addListener(object : Player.Listener {
                     override fun onIsPlayingChanged(isPlaying: Boolean) {
                         if (player !== p) return
-                        if (isPlaying && !countedPlay) state.value.current?.let { song ->
-                            countedPlay = true
-                            updateListening { owner -> record(owner, song) }
-                            val provider = repository
-                            scope.launch { runCatching { provider.reportPlayed(song.id) } }
-                        }
+                        if (!isPlaying) mutableAudioSpectrum.value = List(10) { .12f }
+                        if (isPlaying) state.value.current?.let(::recordCurrentTrack)
                         update { it.copy(playing = isPlaying) }
                     }
                     override fun onPlayWhenReadyChanged(ready: Boolean, reason: Int) {
@@ -823,8 +1234,14 @@ class MusicController private constructor(context: Context) {
                         update { it.copy(buffering = playbackState == Player.STATE_BUFFERING,
                             playWhenReady = if (playbackState == Player.STATE_ENDED) false else it.playWhenReady) }
                         if (playbackState == Player.STATE_ENDED) {
+                            listeningBridge.finished(state.value)
                             desiredPlay = false
                             next()
+                        }
+                    }
+                    override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                        if (activeMediaId != mediaItem?.mediaId) {
+                            handleMediaItemTransition(p, request, mediaItem)
                         }
                     }
                     override fun onPlayerError(error: PlaybackException) { if (player === p) fail(request, "播放失败，请切换音质或重试（${error.errorCodeName}）") }
@@ -837,11 +1254,27 @@ class MusicController private constructor(context: Context) {
                 }
             }
     }
+    private fun audioAttributes() = AudioAttributes.Builder()
+        .setUsage(C.USAGE_MEDIA)
+        .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+        .build()
+
+    @OptIn(UnstableApi::class)
+    fun setAllowOtherAppsAudio(enabled: Boolean) {
+        player?.setAudioAttributes(audioAttributes(), !enabled)
+    }
+
+    fun setGaplessPlayback(enabled: Boolean) {
+        player?.let { p ->
+            if (enabled) prepareUpcoming(p, playback) else cancelUpcoming(p)
+        }
+    }
     fun toggle() { if (state.value.playWhenReady) pause() else resume() }
     internal fun pause() {
         desiredPlay = false
         player?.pause()
         update { it.copy(playWhenReady = false) }
+        persistPlaybackSnapshot(force = true)
     }
     internal fun resume() {
         if (state.value.current == null) return
@@ -861,20 +1294,25 @@ class MusicController private constructor(context: Context) {
     }
     fun previous() {
         val s = state.value
-        if (s.canSkipBack) playAt(if (s.queueIndex > 0) s.queueIndex - 1 else s.queue.lastIndex)
+        if (s.canSkipBack) playAt(if (s.queueIndex > 0) s.queueIndex - 1 else s.queue.lastIndex, TrackChangeDirection.PREVIOUS)
         else seek(0)
     }
     fun next() {
         val s = state.value
-        if (!s.canSkipForward) return
-        if (s.queueIndex < s.queue.lastIndex) playAt(s.queueIndex + 1)
-        else if (s.playMode == PlayMode.SHUFFLE && s.queue.size > 1) {
-            val newRound = sourceQueue.shuffled().toMutableList()
-            if (newRound.first().id == s.current?.id) java.util.Collections.swap(newRound, 0, newRound.lastIndex)
-            start(newRound, 0)
-        } else playAt(0)
+        val plan = preloadPlan ?: upcomingPlaybackPlan(s) ?: return
+        val p = player
+        val prepared = preparedNext
+        if (p != null && prepared?.plan == plan && p.currentMediaItemIndex + 1 < p.mediaItemCount) {
+            if (!startService(playback)) return
+            desiredPlay = true
+            p.playWhenReady = true
+            p.seekToNextMediaItem()
+            return
+        }
+        start(plan.queue, plan.index, direction = TrackChangeDirection.NEXT)
     }
     fun seek(ms: Long) {
+        listeningBridge.seekChanged()
         val position = ms.coerceIn(0, state.value.durationMs.coerceAtLeast(0))
         player?.seekTo(position)
         update { it.copy(positionMs = position) }
@@ -935,6 +1373,19 @@ class MusicController private constructor(context: Context) {
         if (s.current != null) restartStream(s.positionMs + s.trialStartMs, s.playWhenReady)
     }
 
+    fun authorizeKugouPlayback(credential: String): Boolean = try {
+        kugouRepository.saveConceptPlaybackCredential(credential)
+        if (activePlatform == MusicPlatform.KUGOU) {
+            val snapshot = state.value
+            update { it.copy(quality = playbackPreferences.loadQuality(), error = null) }
+            if (snapshot.current != null) restartStream(snapshot.positionMs + snapshot.trialStartMs, snapshot.playWhenReady)
+        }
+        true
+    } catch (error: Exception) {
+        update { it.copy(error = error.message ?: "酷狗概念版播放授权保存失败") }
+        false
+    }
+
     private fun startService(request: Long): Boolean = try {
         ContextCompat.startForegroundService(app, Intent(app, PlaybackService::class.java).putExtra(PlaybackService.EXTRA_PLAYBACK_REQUEST_ID, request)); true
     } catch (e: Exception) { fail(request, "无法启动音乐后台服务，请回到应用重试"); false }
@@ -945,11 +1396,17 @@ class MusicController private constructor(context: Context) {
         app.stopService(Intent(app, PlaybackService::class.java))
     }
     internal fun serviceFailed(request: Long) = fail(request, "系统未能启动音乐媒体服务，请返回应用重试")
-    internal fun serviceDestroyed(request: Long) { if (request == playback) clearPlayback() }
+    internal fun serviceDestroyed(request: Long) {
+        if (request != playback) return
+        val current = state.value
+        if (current.current != null && !current.playing && !current.playWhenReady && !current.buffering) return
+        clearPlayback()
+    }
     private fun clearPlayback() {
         invalidate()
         desiredPlay = false
         sourceQueue = emptyList()
+        playbackSnapshotStore.clear()
         update { it.copy(current = null, queue = emptyList(), queueIndex = -1, playing = false, playWhenReady = false, buffering = false,
             lyrics = emptyList(), positionMs = 0, durationMs = 0, lyricsLoading = false, trialDurationMs = null, trialStartMs = 0) }
     }

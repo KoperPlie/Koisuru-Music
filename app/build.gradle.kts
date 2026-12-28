@@ -18,8 +18,8 @@ android {
         applicationId = "com.ai.assistance.koisuru.musicdemo"
         minSdk = 26
         targetSdk = 36
-        versionCode = 57
-        versionName = "0.1.56"
+        versionCode = 108
+        versionName = "0.1.101"
     }
     if (hasReleaseSigning) signingConfigs {
         create("release") {

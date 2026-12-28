@@ -14,7 +14,10 @@ import javax.crypto.spec.SecretKeySpec
 internal object KugouProtocol {
     const val APP_ID = "1005"
     const val CLIENT_VERSION = "20489"
+    const val CONCEPT_APP_ID = "3116"
+    const val CONCEPT_CLIENT_VERSION = "11440"
     private const val APP_KEY = "OIlwieks28dk2k092lksi2UIkp"
+    private const val CONCEPT_APP_KEY = "LnT6xpN3khm36zse0QzvmgTZ3waWdRSA"
     private const val WEB_KEY = "NVPh5oo715z5DIWAeQlhMDsWXXQV4hwt"
     private const val PUBLIC_KEY = "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDIAG7QOELSYoIJvTFJhMpe1s/gbjDJX51HBNnEl5HXqTW6lQ7LC8jr9fWZTwusknp+sVGzwd40MwP6U5yDE27M/X1+UR4tvOGOqp94TJtQ1EPnWGWXngpeIW5GxoQGao1rmYWAu6oi1z9XkChrsUdC6DJE5E221wf/4WLFxwAtRQIDAQAB"
     private val publicKey by lazy {
@@ -30,15 +33,22 @@ internal object KugouProtocol {
     fun md5(value: String): String = MessageDigest.getInstance("MD5")
         .digest(value.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it.toInt() and 0xff) }
 
-    fun signature(params: Map<String, String>, body: String, web: Boolean = false): String {
-        val salt = if (web) WEB_KEY else APP_KEY
+    fun signature(params: Map<String, String>, body: String, web: Boolean = false, concept: Boolean = false): String {
+        val salt = when {
+            web -> WEB_KEY
+            concept -> CONCEPT_APP_KEY
+            else -> APP_KEY
+        }
         return md5(salt + params.toSortedMap().entries.joinToString("") { "${it.key}=${it.value}" } + body + salt)
     }
 
     fun parameterKey(time: Long): String = md5(APP_ID + APP_KEY + CLIENT_VERSION + time)
 
-    fun streamKey(hash: String, mid: String, userId: String): String =
-        md5(hash + "57ae12eb6890223e355ccfcb74edf70d" + APP_ID + mid + userId)
+    fun streamKey(hash: String, mid: String, userId: String, concept: Boolean = false): String {
+        val salt = if (concept) "185672dd44712f60bb1736df5a377e82" else "57ae12eb6890223e355ccfcb74edf70d"
+        val appId = if (concept) CONCEPT_APP_ID else APP_ID
+        return md5(hash + salt + appId + mid + userId)
+    }
 
     fun rsa(value: JSONObject, padded: Boolean = false): String {
         val bytes = value.toString().toByteArray(Charsets.UTF_8)

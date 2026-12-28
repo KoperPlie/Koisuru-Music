@@ -18,6 +18,7 @@ import com.ai.assistance.koisuru.musicdemo.Stream
 import java.io.IOException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.security.SecureRandom
 import java.util.concurrent.TimeUnit
 import java.util.LinkedHashSet
 import kotlin.coroutines.resume
@@ -79,6 +80,7 @@ class NeteaseRepository(context: Context) : MusicRepository {
     fun saveCookies(cookie: String) {
         val parsed = parseCookieHeader(cookie)
         require(!parsed[AUTH_COOKIE].isNullOrBlank()) { "网易云登录尚未完成，请在官方页面完成登录" }
+        val fingerprinted = ensureFingerprint(parsed)
         synchronized(sessionLock) {
             likeCooldownUntilMs = 0L
             lastLikeMutationAtMs = 0L
@@ -86,8 +88,8 @@ class NeteaseRepository(context: Context) : MusicRepository {
             clearAccountCache()
             loadedSession = true
             sessionCookies = emptyMap()
-            persistCookies(parsed)
-            sessionCookies = parsed
+            persistCookies(fingerprinted)
+            sessionCookies = fingerprinted
         }
     }
 
@@ -199,6 +201,7 @@ class NeteaseRepository(context: Context) : MusicRepository {
                     ),
                     requireLogin = true,
                     expectedGeneration = accountGeneration,
+                    weapi = true,
                 )
                 ensureMutationSucceeded(root, if (liked) "喜欢歌曲" else "取消喜欢歌曲")
                 checkSession(accountGeneration)
@@ -943,6 +946,7 @@ class NeteaseRepository(context: Context) : MusicRepository {
         parameters: Map<String, String> = emptyMap(),
         requireLogin: Boolean = false,
         expectedGeneration: Long? = null,
+        weapi: Boolean = false,
     ): JSONObject = withContext(Dispatchers.IO) {
         ensureActive()
         val session = snapshot()
@@ -952,21 +956,31 @@ class NeteaseRepository(context: Context) : MusicRepository {
         if (requireLogin && session.cookies[AUTH_COOKIE].isNullOrBlank()) {
             throw MusicApiException("请先登录网易云音乐", 301)
         }
-        val url = (ORIGIN + path).toHttpUrlOrNull()
+        val requestPath = if (weapi) path.replaceFirst("/api/", "/weapi/") else path
+        val url = (ORIGIN + requestPath).toHttpUrlOrNull()
             ?: throw MusicApiException("网易云请求地址无效")
         val body = FormBody.Builder().apply {
-            parameters.forEach { (key, value) -> add(key, value) }
-            session.cookies["__csrf"]?.let { add("csrf_token", it) }
+            if (weapi) {
+                val payload = JSONObject()
+                parameters.forEach { (key, value) -> payload.put(key, value) }
+                payload.put("csrf_token", session.cookies["__csrf"].orEmpty())
+                NeteaseWeapi.encode(payload.toString()).forEach { (key, value) -> add(key, value) }
+            } else {
+                parameters.forEach { (key, value) -> add(key, value) }
+                session.cookies["__csrf"]?.let { add("csrf_token", it) }
+            }
         }.build()
         val request = Request.Builder()
             .url(url)
             .post(body)
-            .header("Referer", "$ORIGIN/")
+            .header("Referer", if (weapi) ORIGIN else "$ORIGIN/")
             .header("Origin", ORIGIN)
-            .header("User-Agent", USER_AGENT)
+            .header("User-Agent", if (weapi) WEAPI_USER_AGENT else USER_AGENT)
             .header("Accept", "application/json")
             .apply {
-                if (session.cookies.isNotEmpty()) header("Cookie", cookieHeader(session.cookies))
+                if (session.cookies.isNotEmpty()) {
+                    header("Cookie", if (weapi) weapiCookieHeader(session.cookies) else cookieHeader(session.cookies))
+                }
             }
             .build()
         try {
@@ -1027,7 +1041,10 @@ class NeteaseRepository(context: Context) : MusicRepository {
             } catch (error: Exception) {
                 throw MusicApiException("网易云登录凭据无法读取，请退出后重新登录", 301, error)
             }
-            sessionCookies = parseCookieHeader(raw.orEmpty())
+            val parsed = parseCookieHeader(raw.orEmpty())
+            val fingerprinted = ensureFingerprint(parsed)
+            sessionCookies = fingerprinted
+            if (fingerprinted != parsed) persistCookies(fingerprinted)
             loadedSession = true
         }
         SessionSnapshot(generation, sessionCookies.toMap())
@@ -1080,6 +1097,10 @@ class NeteaseRepository(context: Context) : MusicRepository {
         private const val PLAYLIST_PAGE_SIZE = 100
         private const val MAX_RESPONSE_BYTES = 32L * 1024 * 1024
         private const val USER_AGENT = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+        private const val WEAPI_USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 Edg/124.0.0.0"
+        private const val PC_OS_VERSION = "Microsoft-Windows-10-Professional-build-19045-64bit"
+        private const val PC_APP_VERSION = "3.1.17.204416"
+        private val fingerprintRandom = SecureRandom()
         private val timeTag = Regex("\\[(\\d+):(\\d{1,2})(?:[.:](\\d{1,3}))?]")
         private val offsetTag = Regex("\\[offset:\\s*([+-]?\\d+)\\s*]", RegexOption.IGNORE_CASE)
         private val yrcLineTag = Regex("^\\[(\\d+),(\\d+)]")
@@ -1194,6 +1215,51 @@ class NeteaseRepository(context: Context) : MusicRepository {
         }
 
         private fun cookieHeader(cookies: Map<String, String>): String = cookies.entries.joinToString("; ") { "${it.key}=${it.value}" }
+
+        private fun weapiCookieHeader(cookies: Map<String, String>): String = cookies.toMutableMap().apply {
+            put("__remember_me", "true")
+            put("ntes_kaola_ad", "1")
+            put("os", "pc")
+            put("osver", PC_OS_VERSION)
+            put("appver", PC_APP_VERSION)
+            put("channel", "netease")
+        }.let(::cookieHeader)
+
+        private fun ensureFingerprint(cookies: Map<String, String>): Map<String, String> = cookies.toMutableMap().apply {
+            val nuid = get("_ntes_nuid").takeUnless(String?::isNullOrBlank) ?: randomHex(32).also {
+                put("_ntes_nuid", it)
+            }
+            if (get("_ntes_nnid").isNullOrBlank()) put("_ntes_nnid", "$nuid,${System.currentTimeMillis()}")
+            if (get("WNMCID").isNullOrBlank()) {
+                val suffix = buildString(6) { repeat(6) { append('a' + fingerprintRandom.nextInt(26)) } }
+                put("WNMCID", "$suffix.${System.currentTimeMillis()}.01.0")
+            }
+            if (get("WEVNSM").isNullOrBlank()) put("WEVNSM", "1.0.0")
+            if (get("deviceId").isNullOrBlank()) put("deviceId", randomHex(26).uppercase())
+            if (get("NMTID").isNullOrBlank()) put("NMTID", "00O${randomHex(19)}")
+            if (get("os").isNullOrBlank()) put("os", "pc")
+            val isPc = get("os").equals("pc", ignoreCase = true)
+            if (get("osver").isNullOrBlank()) {
+                put("osver", if (isPc) PC_OS_VERSION else "Android 13")
+            }
+            if (get("appver").isNullOrBlank()) {
+                put("appver", if (isPc) PC_APP_VERSION else "8.10.10.241229")
+            }
+            if (get("channel").isNullOrBlank()) put("channel", "netease")
+        }
+
+        private fun randomHex(byteCount: Int): String {
+            val bytes = ByteArray(byteCount)
+            fingerprintRandom.nextBytes(bytes)
+            val digits = "0123456789abcdef"
+            return buildString(byteCount * 2) {
+                bytes.forEach { byte ->
+                    val value = byte.toInt() and 0xff
+                    append(digits[value ushr 4])
+                    append(digits[value and 0x0f])
+                }
+            }
+        }
 
         private fun imageUrl(value: String): String {
             val parsed = (if (value.startsWith("//")) "https:$value" else value).toHttpUrlOrNull() ?: return ""

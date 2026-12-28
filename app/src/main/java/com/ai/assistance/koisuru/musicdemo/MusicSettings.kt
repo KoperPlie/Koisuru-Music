@@ -63,6 +63,12 @@ data class MusicSettings(
     val accentIndex: Int = 0,
     val followWallpaper: Boolean = false,
     val accentTone: Int = 0,
+    val appDpiScale: Float = 1f,
+    val lyricFontSizeSp: Float = 31f,
+    val listeningChatFontSizeSp: Float = 15f,
+    val listeningChatBubbleScale: Float = 1f,
+    val allowOtherAppsAudio: Boolean = true,
+    val gaplessPlayback: Boolean = true,
 )
 
 /** Small local-only preferences. A custom background URI is persisted by the document picker. */
@@ -84,6 +90,12 @@ class MusicSettingsStore(context: Context) {
         accentIndex = preferences.getInt("accent_index", 0).coerceIn(0, 4),
         followWallpaper = preferences.getBoolean("follow_wallpaper", false),
         accentTone = preferences.getInt("accent_tone", 0).coerceIn(-100, 100),
+        appDpiScale = preferences.getFloat("app_dpi_scale", 1f).coerceIn(0.8f, 1.3f),
+        lyricFontSizeSp = preferences.getFloat("lyric_font_size_sp", 31f).coerceIn(20f, 44f),
+        listeningChatFontSizeSp = preferences.getFloat("listening_chat_font_size_sp", 15f).coerceIn(12f, 22f),
+        listeningChatBubbleScale = preferences.getFloat("listening_chat_bubble_scale", 1f).coerceIn(0.8f, 1.3f),
+        allowOtherAppsAudio = preferences.getBoolean("allow_other_apps_audio", true),
+        gaplessPlayback = preferences.getBoolean("gapless_playback", true),
     )
 
     fun save(settings: MusicSettings) {
@@ -96,6 +108,12 @@ class MusicSettingsStore(context: Context) {
             .putInt("accent_index", settings.accentIndex.coerceIn(0, 4))
             .putBoolean("follow_wallpaper", settings.followWallpaper)
             .putInt("accent_tone", settings.accentTone.coerceIn(-100, 100))
+            .putFloat("app_dpi_scale", settings.appDpiScale.coerceIn(0.8f, 1.3f))
+            .putFloat("lyric_font_size_sp", settings.lyricFontSizeSp.coerceIn(20f, 44f))
+            .putFloat("listening_chat_font_size_sp", settings.listeningChatFontSizeSp.coerceIn(12f, 22f))
+            .putFloat("listening_chat_bubble_scale", settings.listeningChatBubbleScale.coerceIn(0.8f, 1.3f))
+            .putBoolean("allow_other_apps_audio", settings.allowOtherAppsAudio)
+            .putBoolean("gapless_playback", settings.gaplessPlayback)
             .apply()
     }
 

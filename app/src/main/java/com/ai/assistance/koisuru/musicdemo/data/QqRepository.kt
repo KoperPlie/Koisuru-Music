@@ -38,6 +38,26 @@ import org.json.JSONObject
 
 data class PtloginQrPoll(val state: String, val callbackUrl: String = "", val message: String = "")
 
+internal fun normalizeQqOAuthCredential(fields: Map<String, Any?>, loginType: Int): Map<String, Any?> {
+    val credential = fields.toMutableMap()
+    fun firstValue(vararg keys: String): String = keys.firstNotNullOfOrNull { key ->
+        fields[key]?.toString()?.takeIf { it.isNotBlank() && it != "null" }
+    }.orEmpty()
+
+    val musicId = firstValue("str_musicid", "musicid", "uin")
+    val musicKey = firstValue("musickey", "musicKey", "qqmusic_key", "qqmusicKey")
+    if (musicId.isBlank() || musicKey.isBlank()) {
+        throw MusicApiException("QQ 音乐返回的登录凭据不完整", 401)
+    }
+
+    credential["str_musicid"] = musicId
+    credential["musicid"] = musicId
+    credential["musickey"] = musicKey
+    credential["qqmusic_key"] = musicKey
+    credential["loginType"] = loginType
+    return credential
+}
+
 /** Direct QQ Music web/API adapter. It intentionally keeps the protocol layer in Kotlin. */
 class QqRepository(context: Context) : MusicRepository {
     private val app = context.applicationContext
@@ -1006,22 +1026,35 @@ class QqRepository(context: Context) : MusicRepository {
         if (code.isBlank()) throw MusicApiException("授权码为空，请重新登录")
         val param = JSONObject().put("code", code)
         if (wechat) param.put("strAppid", "wx48db31d50e334801")
-        val request = JSONObject().put("comm", JSONObject().put("ct", 24).put("cv", 0).put("platform", "yqq"))
+        val request = JSONObject().put(
+            "comm",
+            JSONObject().put("ct", 24).put("cv", 0).put("platform", "yqq")
+                .put("tmeLoginType", if (wechat) 1 else 2),
+        )
             .put("req", JSONObject().put("module", if (wechat) "music.login.LoginServer" else "QQConnectLogin.LoginServer")
                 .put("method", if (wechat) "Login" else "QQLogin").put("param", param))
         val root = postJson(
             "https://u.y.qq.com/cgi-bin/musicu.fcg",
             request,
-            mapOf("Referer" to "https://y.qq.com/"),
-            contentType = "application/x-www-form-urlencoded",
+            mapOf(
+                "Origin" to "https://y.qq.com",
+                "Referer" to "https://y.qq.com/",
+                "Cookie" to "",
+            ),
         )
         val req = root.optJSONObject("req") ?: root.optJSONObject("req_0") ?: root
+        if (root.has("code") && root.optInt("code") != 0) {
+            throw MusicApiException("QQ 音乐授权失败（错误码 ${root.optInt("code")}）", 401)
+        }
+        if (req !== root && req.has("code") && req.optInt("code") != 0) {
+            throw MusicApiException("QQ 音乐授权失败（错误码 ${req.optInt("code")}）", 401)
+        }
         val data = req.optJSONObject("data") ?: throw MusicApiException("QQ 音乐没有返回登录凭据", 401)
-        val credential = JSONObject(data.toString())
-        val musicId = firstText(credential, "str_musicid", "musicid", "uin")
-        val key = firstText(credential, "musickey", "qqmusic_key")
-        if (musicId.isBlank() || key.isBlank()) throw MusicApiException("QQ 音乐返回的登录凭据不完整", 401)
-        credential.put("str_musicid", musicId).put("musicid", musicId).put("loginType", if (wechat) 1 else 2)
+        val fields = data.keys().asSequence().associateWith { data.opt(it) }
+        val credential = JSONObject()
+        normalizeQqOAuthCredential(fields, if (wechat) 1 else 2).forEach { (key, value) ->
+            credential.put(key, value)
+        }
         return credential.toString()
     }
 

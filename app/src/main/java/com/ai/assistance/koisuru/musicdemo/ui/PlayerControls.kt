@@ -17,6 +17,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Album
+import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.automirrored.rounded.List
 import androidx.compose.material.icons.rounded.Lyrics
@@ -58,61 +59,113 @@ internal fun PlayerControls(
     modifier: Modifier,
     onToggleListeningTogether: (() -> Unit)? = null,
     listeningTogetherActive: Boolean = false,
+    onToggleListeningChat: (() -> Unit)? = null,
+    listeningChatVisible: Boolean = false,
+    chatPaneOnly: Boolean = false,
 ) {
     BoxWithConstraints(modifier) {
         val small = maxHeight < 185.dp
         val buttonSize = (maxHeight * .32f).coerceIn(44.dp, 76.dp)
-        Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
-            PlayerTimeline(state, controller::seek, onQuality, small)
-            Row(Modifier.weight(1f).fillMaxWidth(.94f), horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically) {
-                GlassControl(Transport.PREVIOUS, buttonSize, state.canSkipBack, controller::previous)
-                val action = when {
-                    state.buffering && state.playWhenReady -> Transport.LOADING
-                    state.playWhenReady -> Transport.PAUSE
-                    else -> Transport.PLAY
-                }
-                GlassControl(action, buttonSize, true, controller::toggle)
-                GlassControl(Transport.NEXT, buttonSize, state.canSkipForward, controller::next)
+        if (chatPaneOnly) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                PlayerPaneBar(
+                    lyricsVisible = lyricsVisible,
+                    queueVisible = queueVisible,
+                    onToggleLyrics = onToggleLyrics,
+                    onToggleQueue = onToggleQueue,
+                    onToggleListeningTogether = onToggleListeningTogether,
+                    listeningTogetherActive = listeningTogetherActive,
+                    onToggleListeningChat = onToggleListeningChat,
+                    listeningChatVisible = listeningChatVisible,
+                    small = small,
+                )
             }
-            Row(Modifier.fillMaxWidth(.75f).height(if (small) 38.dp else 48.dp),
-                horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                PlayerPaneButton(
-                    title = if (queueVisible) {
-                        if (lyricsVisible) "返回歌词" else "返回专辑封面"
-                    } else if (lyricsVisible) "显示专辑封面" else "显示歌词",
-                    active = lyricsVisible,
-                    onClick = onToggleLyrics) { tint ->
-                    AnimatedContent(lyricsVisible, contentAlignment = Alignment.Center, label = "lyrics-toggle",
-                        transitionSpec = {
-                            (fadeIn(tween(160, 50)) + scaleIn(tween(220), initialScale = .72f))
-                                .togetherWith(fadeOut(tween(110)) + scaleOut(tween(130), targetScale = .74f))
-                        }) { showAlbum ->
-                        Icon(if (showAlbum) Icons.Rounded.Album else Icons.Rounded.Lyrics,
-                            null, Modifier.size(24.dp), tint = tint)
+        } else {
+            Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
+                PlayerTimeline(state, controller::seek, onQuality, small)
+                Row(Modifier.weight(1f).fillMaxWidth(.94f), horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically) {
+                    GlassControl(Transport.PREVIOUS, buttonSize, state.canSkipBack, controller::previous)
+                    val action = when {
+                        state.buffering && state.playWhenReady -> Transport.LOADING
+                        state.playWhenReady -> Transport.PAUSE
+                        else -> Transport.PLAY
                     }
+                    GlassControl(action, buttonSize, true, controller::toggle)
+                    GlassControl(Transport.NEXT, buttonSize, state.canSkipForward, controller::next)
                 }
-                Box(Modifier.size(48.dp)
-                    .then(if (onToggleListeningTogether == null) Modifier else Modifier
-                        .clip(CircleShape)
-                        .clickable(role = Role.Button, onClickLabel = "切换一起听预览", onClick = onToggleListeningTogether))
-                    .semantics {
-                    contentDescription = if (onToggleListeningTogether == null) "一起听歌，暂未开放" else "一起听"
-                    role = Role.Button
-                    if (onToggleListeningTogether == null) disabled()
-                }, contentAlignment = Alignment.Center) {
-                    Icon(ListenTogetherIcon, null, Modifier.size(25.dp),
-                        tint = Color.White.copy(when {
-                            onToggleListeningTogether == null -> .46f
-                            listeningTogetherActive -> .96f
-                            else -> .72f
-                        }))
-                }
-                PlayerPaneButton(if (queueVisible) "收起播放列表" else "显示播放列表", queueVisible, onToggleQueue) { tint ->
-                    Icon(Icons.AutoMirrored.Rounded.List, null, Modifier.size(28.dp), tint = tint)
-                }
+                PlayerPaneBar(
+                    lyricsVisible = lyricsVisible,
+                    queueVisible = queueVisible,
+                    onToggleLyrics = onToggleLyrics,
+                    onToggleQueue = onToggleQueue,
+                    onToggleListeningTogether = onToggleListeningTogether,
+                    listeningTogetherActive = listeningTogetherActive,
+                    onToggleListeningChat = onToggleListeningChat,
+                    listeningChatVisible = listeningChatVisible,
+                    small = small,
+                )
+                Spacer(Modifier.height(if (small) 3.dp else this@BoxWithConstraints.maxHeight * .054f))
             }
-            Spacer(Modifier.height(if (small) 3.dp else this@BoxWithConstraints.maxHeight * .054f))
+        }
+    }
+}
+
+@Composable
+private fun PlayerPaneBar(
+    lyricsVisible: Boolean,
+    queueVisible: Boolean,
+    onToggleLyrics: () -> Unit,
+    onToggleQueue: () -> Unit,
+    onToggleListeningTogether: (() -> Unit)?,
+    listeningTogetherActive: Boolean,
+    onToggleListeningChat: (() -> Unit)?,
+    listeningChatVisible: Boolean,
+    small: Boolean,
+) {
+    val showListeningChat = listeningTogetherActive && onToggleListeningChat != null
+    Row(Modifier.fillMaxWidth(if (showListeningChat) .94f else .75f).height(if (small) 38.dp else 48.dp),
+        horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+        PlayerPaneButton(
+            title = if (queueVisible) {
+                if (lyricsVisible) "返回歌词" else "返回专辑封面"
+            } else if (lyricsVisible) "显示专辑封面" else "显示歌词",
+            active = lyricsVisible,
+            onClick = onToggleLyrics,
+        ) { tint ->
+            AnimatedContent(lyricsVisible, contentAlignment = Alignment.Center, label = "lyrics-toggle",
+                transitionSpec = {
+                    (fadeIn(tween(160, 50)) + scaleIn(tween(220), initialScale = .72f))
+                        .togetherWith(fadeOut(tween(110)) + scaleOut(tween(130), targetScale = .74f))
+                }) { showAlbum ->
+                Icon(if (showAlbum) Icons.Rounded.Album else Icons.Rounded.Lyrics,
+                    null, Modifier.size(24.dp), tint = tint)
+            }
+        }
+        Box(Modifier.size(48.dp)
+            .then(if (onToggleListeningTogether == null) Modifier else Modifier
+                .clip(CircleShape)
+                .clickable(role = Role.Button, onClickLabel = "邀请联系人一起听", onClick = onToggleListeningTogether))
+            .semantics {
+                contentDescription = if (onToggleListeningTogether == null) "一起听歌，暂未开放" else "一起听"
+                role = Role.Button
+                if (onToggleListeningTogether == null) disabled()
+            }, contentAlignment = Alignment.Center) {
+            Icon(ListenTogetherIcon, null, Modifier.size(25.dp),
+                tint = Color.White.copy(when {
+                    onToggleListeningTogether == null -> .46f
+                    listeningTogetherActive -> .96f
+                    else -> .72f
+                }))
+        }
+        if (showListeningChat) {
+            PlayerPaneButton("一起听聊天", active = listeningChatVisible,
+                onClick = requireNotNull(onToggleListeningChat)) { tint ->
+                Icon(Icons.Rounded.ChatBubbleOutline, null, Modifier.size(25.dp), tint = tint)
+            }
+        }
+        PlayerPaneButton(if (queueVisible) "收起播放列表" else "显示播放列表", queueVisible, onToggleQueue) { tint ->
+            Icon(Icons.AutoMirrored.Rounded.List, null, Modifier.size(28.dp), tint = tint)
         }
     }
 }

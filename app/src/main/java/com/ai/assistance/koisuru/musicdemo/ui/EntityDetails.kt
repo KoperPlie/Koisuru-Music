@@ -84,7 +84,7 @@ internal fun TrackDetailScreen(
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text("专辑", color = MusicMuted, fontSize = 12.sp, modifier = Modifier.weight(.32f))
                     Text(track.album.ifBlank { "暂无专辑信息" }, color = MusicInk, fontSize = 12.sp,
-                        modifier = Modifier.weight(.68f).clickable(enabled = track.album.isNotBlank()) {
+                        modifier = Modifier.weight(.68f).clickable(enabled = track.album.isNotBlank() && track.hasAlbumReference(state.platform)) {
                             onAlbum(track.albumFor(state.platform))
                         }, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }

@@ -7,8 +7,6 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
@@ -33,8 +31,7 @@ import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -48,7 +45,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
-import kotlinx.coroutines.isActive
 
 data class ListeningTogetherState(
     val currentAvatar: String?,
@@ -56,6 +52,9 @@ data class ListeningTogetherState(
     val playing: Boolean,
     val accentColor: Color,
     val connected: Boolean,
+    val partnerName: String? = null,
+    val partnerJoined: Boolean = true,
+    val statusText: String = "一起听",
 )
 
 @Composable
@@ -67,23 +66,17 @@ fun ListeningTogetherHeader(
     opacity: Float = 1f,
     motionStrength: Float = 1f,
     audioSpectrum: List<Float>? = null,
+    showStatusLabel: Boolean = true,
 ) {
-    val waveMotion = remember { Animatable(.58f) }
-    LaunchedEffect(state.playing, audioSpectrum == null) {
-        if (state.playing && audioSpectrum == null) {
-            while (isActive) {
-                waveMotion.animateTo(.92f, tween(560, easing = FastOutSlowInEasing))
-                waveMotion.animateTo(.34f, tween(560, easing = FastOutSlowInEasing))
-            }
-        } else {
-            waveMotion.animateTo(.58f, tween(180))
-        }
-    }
     val displayedBands = List(9) { index ->
-        val fallback = if (state.playing && audioSpectrum == null) waveMotion.value else .58f
-        val target = if (state.playing) audioSpectrum?.getOrNull(index) ?: fallback else .58f
+        val target = if (state.playing) audioSpectrum?.getOrNull(index) ?: .12f else .12f
         animateFloatAsState(target, tween(90), label = "audio-spectrum-$index").value
     }
+    val beatPulse by animateFloatAsState(
+        targetValue = if (state.playing) audioSpectrum?.getOrNull(9) ?: .12f else .12f,
+        animationSpec = tween(70),
+        label = "audio-beat-pulse",
+    )
 
     AnimatedVisibility(
         visible = state.connected,
@@ -94,7 +87,7 @@ fun ListeningTogetherHeader(
             slideOutVertically(tween(300)) { -it / 12 },
     ) {
         Column(
-            Modifier.fillMaxWidth().height(78.dp).padding(horizontal = 20.dp)
+            Modifier.fillMaxWidth().height(if (showStatusLabel) 78.dp else 50.dp).padding(horizontal = 20.dp)
                 .alpha(opacity.coerceIn(0f, 1f)),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
@@ -110,7 +103,7 @@ fun ListeningTogetherHeader(
                     val halfWave = waveWidth.toPx() / 2f
                     val leftWave = center - halfWave
                     val rightWave = center + halfWave
-                    val curve = 5.dp.toPx()
+                    val curve = (2.dp + 7.dp * beatPulse.coerceIn(.08f, 1f)).toPx()
                     val leftPath = Path().apply {
                         moveTo(leftStart, y)
                         cubicTo(
@@ -137,7 +130,7 @@ fun ListeningTogetherHeader(
                     )
                     val paths = listOf(leftPath, rightPath)
                     paths.forEach { path ->
-                        drawPath(path, accent.copy(alpha = .20f), style = Stroke(8.dp.toPx(), cap = StrokeCap.Round))
+                        drawPath(path, accent.copy(alpha = .14f + beatPulse * .12f), style = Stroke(8.dp.toPx(), cap = StrokeCap.Round))
                         drawPath(path, accent.copy(alpha = .28f), style = Stroke(4.dp.toPx(), cap = StrokeCap.Round))
                         drawPath(path, lineBrush, style = Stroke(1.35.dp.toPx(), cap = StrokeCap.Round))
                     }
@@ -179,19 +172,23 @@ fun ListeningTogetherHeader(
                     Modifier.align(Alignment.CenterEnd).offset(x = -avatarCenterOffset),
                     contentAlignment = Alignment.Center,
                 ) {
-                    TogetherAvatar(state.partnerAvatar, "共同听歌者头像", state.accentColor, avatarSize)
+                    TogetherAvatar(state.partnerAvatar.takeIf { state.partnerJoined },
+                        if (state.partnerJoined) state.partnerName?.let { "$it 的头像" } ?: "共同听歌者头像" else "等待角色同意",
+                        state.accentColor, avatarSize)
                 }
             }
-            Spacer(Modifier.height(3.dp))
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Box(Modifier.size(width = 14.dp, height = 1.dp)
-                    .background(state.accentColor.copy(alpha = .54f), CircleShape))
-                Text("♫ 一起听", color = Color.White.copy(.91f), fontSize = 14.sp, lineHeight = 18.sp)
-                Box(Modifier.size(width = 14.dp, height = 1.dp)
-                    .background(state.accentColor.copy(alpha = .54f), CircleShape))
+            if (showStatusLabel) {
+                Spacer(Modifier.height(3.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Box(Modifier.size(width = 14.dp, height = 1.dp)
+                        .background(state.accentColor.copy(alpha = .54f), CircleShape))
+                    Text("♫ ${state.statusText}", color = Color.White.copy(.91f), fontSize = 14.sp, lineHeight = 18.sp)
+                    Box(Modifier.size(width = 14.dp, height = 1.dp)
+                        .background(state.accentColor.copy(alpha = .54f), CircleShape))
+                }
             }
         }
     }
@@ -209,9 +206,6 @@ private fun TogetherAvatar(image: String?, description: String, accent: Color, a
             .background(Color(0xff34313d)),
         contentAlignment = Alignment.Center,
     ) {
-        Icon(Icons.Rounded.Person, null, Modifier.size(avatarSize * .48f), tint = Color.White.copy(.74f))
-        if (!image.isNullOrBlank()) {
-            AsyncImage(image, description, Modifier.fillMaxSize().clip(CircleShape))
-        }
+        ListeningTogetherAvatar(image, description, accent, Modifier.fillMaxSize())
     }
 }
